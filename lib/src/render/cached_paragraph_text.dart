@@ -2,10 +2,9 @@
 ///
 /// ## 模型(对齐 TopicCardLayout 的全局 LRU + ensureWidth)
 ///
-/// [ParagraphLayoutCache]:(FlattenResult 身份, 环境样式, 宽度桶) → 已
-/// layout 的 ui.Paragraph。FlattenResult 已按 (inlines, baseStyle, theme)
-/// 全局缓存(FlattenCache),其身份携带内容+样式+主题;这里再叠**环境**
-/// (DefaultTextStyle/方向/缩放/对齐)与宽度。
+/// [ParagraphLayoutCache]:(纯排版数据, 环境样式, 宽度约束) → 已
+/// layout 的 ui.Paragraph。文字、样式和占位尺寸按值比较，缓存不持有
+/// FlattenResult；手势、回调和内嵌组件留在各自的显示实例中。
 ///
 /// [CachedParagraphText]:直绘 widget。layout 阶段从缓存取(或建)
 /// ui.Paragraph → performLayout 查表报尺寸;paint = drawParagraph。
@@ -27,7 +26,8 @@
 ///
 /// ## 适用面(分路判据,由 InlineSpanText 把关)
 ///
-/// 支持纯文本及占位尺寸确定的行内组件，其他段落走 RichText。
+/// 文字及占位尺寸已知的段落可缓存排版，其他段落走 RichText。
+/// 链接命中和岛组件始终取自当前实例，预热只留下无行为的布局数据。
 ///
 /// ## 链接命中
 ///
@@ -48,6 +48,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
 import '../flatten/inline_flattener.dart';
+import '../flatten/paragraph_layout_data.dart';
 import '../selection/block_text_geometry.dart';
 import 'paragraph_warmup.dart';
 
@@ -143,7 +144,7 @@ class ParagraphIntrinsics {
   final double maxIntrinsicWidth;
 }
 
-/// (FlattenResult 身份, env, 宽度桶) → ParagraphLayoutEntry 的全局 LRU。
+/// (纯排版数据, env, 宽度约束) → ParagraphLayoutEntry 的全局 LRU。
 class ParagraphLayoutCache {
   ParagraphLayoutCache._();
 
@@ -165,10 +166,9 @@ class ParagraphLayoutCache {
   static void Function(int micros)? profileHook;
 
   /// 取(或排)某段落在 [minWidth]..[maxWidth] 约束下的布局。
-  /// 宽度桶 0.5px(TopicCardLayout.ensureWidth 同款阈值);tight 约束
-  /// (minWidth == maxWidth)单独成桶(不收缩)。
+  /// 完整记录 min/max，避免不同约束误用同一段落的收缩尺寸或换行结果。
   static ParagraphLayoutEntry obtain(
-    FlattenResult flat,
+    ParagraphLayoutData data,
     ParagraphEnv env,
     double minWidth,
     double maxWidth,
@@ -176,14 +176,18 @@ class ParagraphLayoutCache {
     // 无界宽兜底:IntrinsicWidth/IntrinsicHeight 会以 infinity 询问内在尺寸,
     // 未约束的 Row / 横向 Scrollable 里布局也会给到无穷 maxWidth。退化成段落
     // 自身的内在宽度(语义 = 「有多宽排多宽」,由下方 _layout 的
-    // maxIntrinsicWidth.clamp 收缩实现);不兜底的话下面的宽度桶
-    // `(inf * 2).round()` 会抛 "Unsupported operation: Infinity or NaN toInt",
-    // 整棵内容子树布局失败 —— 表现就是正文一个像素都画不出来。
+    // maxIntrinsicWidth.clamp 收缩实现);不兜底的话 infinity 会直接进
+    // ui.ParagraphConstraints,尺寸和换行都不成立,整棵内容子树布局失败 ——
+    // 表现就是正文一个像素都画不出来。
     if (!maxWidth.isFinite) {
       maxWidth = 1000000;
     }
-    final tight = minWidth == maxWidth;
-    final key = _LayoutKey(flat, env, (maxWidth * 2).round(), tight);
+    // 内在尺寸询问可能两端都无穷:min 也要落回有限值,否则 _layout 里
+    // clamp(minWidth, maxWidth) 下界大于上界会抛 ArgumentError。
+    if (!minWidth.isFinite) {
+      minWidth = 0;
+    }
+    final key = _LayoutKey(data, env, minWidth, maxWidth);
     final existing = _entries.remove(key);
     if (existing != null) {
       _entries[key] = existing; // LRU touch
@@ -193,7 +197,7 @@ class ParagraphLayoutCache {
     misses++;
     final hook = profileHook;
     final sw = hook == null ? null : (Stopwatch()..start());
-    final entry = _layout(flat, env, minWidth, maxWidth);
+    final entry = _layout(data, env, minWidth, maxWidth);
     if (sw != null && hook != null) {
       sw.stop();
       hook(sw.elapsedMicroseconds);
@@ -208,18 +212,19 @@ class ParagraphLayoutCache {
   }
 
   /// 内在宽度度量(无限宽排一次,min/max 与约束无关;结果按 env 缓存)。
-  static ParagraphIntrinsics intrinsics(FlattenResult flat, ParagraphEnv env) {
-    final key = _MetricsKey(flat, env);
+  static ParagraphIntrinsics intrinsics(
+      ParagraphLayoutData data, ParagraphEnv env) {
+    final key = _MetricsKey(data, env);
     final cached = _metrics[key];
     if (cached != null) return cached;
-    final paragraph = _build(flat, env)
+    final paragraph = _build(data, env)
       ..layout(const ui.ParagraphConstraints(width: double.infinity));
     final result = ParagraphIntrinsics(
       minIntrinsicWidth: paragraph.minIntrinsicWidth,
       maxIntrinsicWidth: paragraph.maxIntrinsicWidth,
     );
     paragraph.dispose();
-    // 有界:跟布局缓存同源(FlattenResult 有限),粗略限一手防泄漏。
+    // 有界:与布局缓存保持同量级，避免度量结果无限增长。
     if (_metrics.length > _cap) _metrics.clear();
     _metrics[key] = result;
     return result;
@@ -238,9 +243,8 @@ class ParagraphLayoutCache {
     _metrics.clear();
   }
 
-  static ui.Paragraph _build(FlattenResult flat, ParagraphEnv env) {
+  static ui.Paragraph _build(ParagraphLayoutData data, ParagraphEnv env) {
     // Text.rich 同构:外层 DefaultTextStyle,内层我们的 span。
-    final root = TextSpan(style: env.rootStyle, children: [flat.span]);
     final builder = ui.ParagraphBuilder(
       env.rootStyle.getParagraphStyle(
         textAlign: env.textAlign,
@@ -248,48 +252,31 @@ class ParagraphLayoutCache {
         textScaler: env.textScaler,
       ),
     );
-    root.build(
+    builder.pushStyle(env.rootStyle.getTextStyle(textScaler: env.textScaler));
+    data.build(
       builder,
       textScaler: env.textScaler,
-      dimensions: _placeholderDims(flat, env),
+      placeholderScale: islandScale(data, env),
     );
+    builder.pop();
     return builder.build();
   }
 
-  /// 岛占位尺寸(直绘判据保证 islands 全非 null)。缩放语义对齐 SDK:
-  /// RichText 给 WidgetSpan child 包 _AutoScaleInlineWidget(按字号缩放
-  /// 因子放大 child),占位 = child 布局尺寸 × 因子;这里等价地把确定
-  /// 尺寸 × 因子(emoji 尺寸恒derive自根字号,因子按根字号算)。
-  static List<PlaceholderDimensions>? _placeholderDims(
-    FlattenResult flat,
-    ParagraphEnv env,
-  ) {
-    if (flat.islands.isEmpty) return const [];
-    final scale = islandScale(flat, env);
-    return [
-      for (final island in flat.islands)
-        PlaceholderDimensions(
-          size: Size(island!.width * scale, island.height * scale),
-          alignment: island.alignment,
-        ),
-    ];
-  }
-
   /// 岛的 textScaler 缩放因子(1.0 = 无系统字体缩放,绝对主流)。
-  static double islandScale(FlattenResult flat, ParagraphEnv env) {
+  static double islandScale(ParagraphLayoutData data, ParagraphEnv env) {
     final fontSize =
-        flat.span.style?.fontSize ?? env.rootStyle.fontSize ?? 14.0;
+        data.fontSize ?? env.rootStyle.fontSize ?? 14.0;
     if (fontSize == 0) return 0;
     return env.textScaler.scale(fontSize) / fontSize;
   }
 
   static ParagraphLayoutEntry _layout(
-    FlattenResult flat,
+    ParagraphLayoutData data,
     ParagraphEnv env,
     double minWidth,
     double maxWidth,
   ) {
-    final paragraph = _build(flat, env)
+    final paragraph = _build(data, env)
       ..layout(ui.ParagraphConstraints(width: maxWidth));
     var contentWidth = maxWidth;
     if (minWidth != maxWidth) {
@@ -310,35 +297,38 @@ class ParagraphLayoutCache {
 }
 
 class _LayoutKey {
-  _LayoutKey(this.flat, this.env, this.bucket, this.tight);
-  final FlattenResult flat;
+  _LayoutKey(this.data, this.env, this.minWidth, this.maxWidth);
+  final ParagraphLayoutData data;
   final ParagraphEnv env;
-  final int bucket;
-  final bool tight;
+  final double minWidth;
+  final double maxWidth;
 
   @override
   bool operator ==(Object other) =>
       other is _LayoutKey &&
-      identical(other.flat, flat) &&
+      other.data == data &&
       other.env == env &&
-      other.bucket == bucket &&
-      other.tight == tight;
+      other.minWidth == minWidth &&
+      other.maxWidth == maxWidth;
 
   @override
-  int get hashCode => Object.hash(identityHashCode(flat), env, bucket, tight);
+  int get hashCode =>
+      Object.hash(data, env, minWidth, maxWidth);
 }
 
 class _MetricsKey {
-  _MetricsKey(this.flat, this.env);
-  final FlattenResult flat;
+  _MetricsKey(this.data, this.env);
+  final ParagraphLayoutData data;
   final ParagraphEnv env;
 
   @override
   bool operator ==(Object other) =>
-      other is _MetricsKey && identical(other.flat, flat) && other.env == env;
+      other is _MetricsKey &&
+      other.data == data &&
+      other.env == env;
 
   @override
-  int get hashCode => Object.hash(identityHashCode(flat), env);
+  int get hashCode => Object.hash(data, env);
 }
 
 /// 直绘段落 widget:缓存 ui.Paragraph 上屏 + 链接命中 + 选区几何 + 语义。
@@ -348,16 +338,21 @@ class _MetricsKey {
 /// layout 后按 getBoxesForPlaceholders 摆进占位坑 —— 与 RenderParagraph
 /// 处理 WidgetSpan 同款机制(同一渲染树/变换链,非 overlay 对齐)。
 class CachedParagraphText extends MultiChildRenderObjectWidget {
-  CachedParagraphText({super.key, required this.result, this.textAlign})
-    : super(
-        children: [
-          for (final island in result.islands)
-            if (island != null) island.child,
-        ],
-      );
+  CachedParagraphText({
+    super.key,
+    required this.result,
+    this.textAlign,
+    this.warmupStyle,
+  }) : super(
+          children: [
+            for (final island in result.islands)
+              if (island != null) island.child,
+          ],
+        );
 
   final FlattenResult result;
   final TextAlign? textAlign;
+  final ParagraphWarmupStyle? warmupStyle;
 
   ParagraphEnv _env(BuildContext context) {
     final defaults = DefaultTextStyle.of(context);
@@ -371,9 +366,18 @@ class CachedParagraphText extends MultiChildRenderObjectWidget {
     );
   }
 
+  ParagraphWarmupTracker _tracker(BuildContext context) =>
+      ParagraphWarmupScope.maybeOf(context) ??
+      ParagraphWarmupProbe.globalTracker;
+
   @override
   RenderObject createRenderObject(BuildContext context) =>
-      RenderCachedParagraph(result: result, env: _env(context));
+      RenderCachedParagraph(
+        result: result,
+        env: _env(context),
+        warmupStyle: warmupStyle,
+        warmupTracker: _tracker(context),
+      );
 
   @override
   void updateRenderObject(
@@ -382,7 +386,9 @@ class CachedParagraphText extends MultiChildRenderObjectWidget {
   ) {
     renderObject
       ..result = result
-      ..env = _env(context);
+      ..env = _env(context)
+      ..warmupStyle = warmupStyle
+      ..warmupTracker = _tracker(context);
   }
 }
 
@@ -400,17 +406,24 @@ class RenderCachedParagraph extends RenderBox
   RenderCachedParagraph({
     required FlattenResult result,
     required ParagraphEnv env,
-  }) : _result = result,
-       _env = env;
+    ParagraphWarmupStyle? warmupStyle,
+    ParagraphWarmupTracker? warmupTracker,
+  })  : _result = result,
+        _env = env,
+        _warmupStyle = warmupStyle,
+        _warmupTracker = warmupTracker;
 
   FlattenResult _result;
   FlattenResult get result => _result;
   set result(FlattenResult value) {
     if (identical(_result, value)) return;
+    final layoutChanged = _result.layoutData != value.layoutData;
     _result = value;
-    _releaseEntry();
     _cachedPlainText = null;
-    markNeedsLayout();
+    if (layoutChanged) {
+      _releaseEntry();
+      markNeedsLayout();
+    }
     markNeedsSemanticsUpdate();
   }
 
@@ -424,8 +437,48 @@ class RenderCachedParagraph extends RenderBox
     markNeedsSemanticsUpdate();
   }
 
+  ParagraphWarmupStyle? _warmupStyle;
+  set warmupStyle(ParagraphWarmupStyle? value) {
+    if (_warmupStyle == value) return;
+    _warmupStyle = value;
+    _syncWarmupContextIfLaidOut();
+  }
+
+  ParagraphWarmupTracker? _warmupTracker;
+  set warmupTracker(ParagraphWarmupTracker? value) {
+    if (identical(_warmupTracker, value)) return;
+    _warmupTracker?.remove(this);
+    _warmupTracker = value;
+    final ctx = _lastWarmupContext;
+    if (attached && ctx != null) {
+      _warmupTracker?.put(this, ctx);
+    }
+  }
+
   ParagraphLayoutEntry? _entry;
   String? _cachedPlainText;
+  WarmupContext? _lastWarmupContext;
+  double? _lastLayoutMinWidth;
+  double? _lastLayoutMaxWidth;
+
+  void _syncWarmupContextIfLaidOut() {
+    final style = _warmupStyle;
+    final minW = _lastLayoutMinWidth;
+    final maxW = _lastLayoutMaxWidth;
+    if (style == null || minW == null || maxW == null) return;
+    final ctx = WarmupContext(
+      baseStyle: style.baseStyle,
+      theme: style.theme,
+      flattener: style.flattener,
+      env: _env,
+      minWidth: minW,
+      maxWidth: maxW,
+    );
+    _lastWarmupContext = ctx;
+    if (attached) {
+      _warmupTracker?.put(this, ctx);
+    }
+  }
 
   /// 交还当前条目的持有权(换内容 / 换环境 / 本对象销毁)。
   void _releaseEntry() {
@@ -434,9 +487,25 @@ class RenderCachedParagraph extends RenderBox
   }
 
   @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    final ctx = _lastWarmupContext;
+    if (ctx != null) {
+      _warmupTracker?.put(this, ctx);
+    }
+  }
+
+  @override
+  void detach() {
+    _warmupTracker?.remove(this);
+    super.detach();
+  }
+
+  @override
   void dispose() {
     // RenderObject 销毁时必须交还持有权,否则被逐出的条目永远等不到
     // 引用归零,native Paragraph 泄漏。
+    _warmupTracker?.remove(this);
     _releaseEntry();
     super.dispose();
   }
@@ -459,7 +528,7 @@ class RenderCachedParagraph extends RenderBox
   @override
   void performLayout() {
     final obtained = ParagraphLayoutCache.obtain(
-      _result,
+      _result.layoutData!,
       _env,
       constraints.minWidth,
       constraints.maxWidth,
@@ -472,12 +541,26 @@ class RenderCachedParagraph extends RenderBox
       _entry = obtained;
     }
     final entry = obtained;
-    // 预热探针:登记真实布局用的 (env, 约束宽),idle 预热同源构 key。
-    ParagraphWarmupProbe.noteEnv(
-      _env,
-      constraints.minWidth,
-      constraints.maxWidth,
-    );
+    // 预热探针:按活跃实例原子登记真实布局用的 (style, env, 约束宽),
+    // 宽度/主题/字号变化时原地覆写，不保留过期历史宽度。
+    _lastLayoutMinWidth = constraints.minWidth;
+    _lastLayoutMaxWidth = constraints.maxWidth;
+    final style = _warmupStyle;
+    if (style != null) {
+      final ctx = WarmupContext(
+        baseStyle: style.baseStyle,
+        theme: style.theme,
+        flattener: style.flattener,
+        env: _env,
+        minWidth: constraints.minWidth,
+        maxWidth: constraints.maxWidth,
+      );
+      _lastWarmupContext = ctx;
+      _warmupTracker?.put(this, ctx);
+    } else {
+      ParagraphWarmupProbe.noteEnv(
+          _env, constraints.minWidth, constraints.maxWidth);
+    }
     size = constraints.constrain(entry.size);
 
     // 岛子节点:tight 约束到占位尺寸(与 addPlaceholder 一致;emoji
@@ -485,7 +568,7 @@ class RenderCachedParagraph extends RenderBox
     var child = firstChild;
     if (child == null) return;
     final boxes = entry.paragraph.getBoxesForPlaceholders();
-    final scale = ParagraphLayoutCache.islandScale(_result, _env);
+    final scale = ParagraphLayoutCache.islandScale(_result.layoutData!, _env);
     var boxIndex = 0;
     for (final island in _result.islands) {
       if (island == null) continue; // 直绘判据下不该出现,防御跳过
@@ -502,11 +585,11 @@ class RenderCachedParagraph extends RenderBox
 
   @override
   double computeMinIntrinsicWidth(double height) =>
-      ParagraphLayoutCache.intrinsics(_result, _env).minIntrinsicWidth;
+      ParagraphLayoutCache.intrinsics(_result.layoutData!, _env).minIntrinsicWidth;
 
   @override
   double computeMaxIntrinsicWidth(double height) =>
-      ParagraphLayoutCache.intrinsics(_result, _env).maxIntrinsicWidth;
+      ParagraphLayoutCache.intrinsics(_result.layoutData!, _env).maxIntrinsicWidth;
 
   @override
   double computeMinIntrinsicHeight(double width) => _heightAtWidth(width);
@@ -515,7 +598,7 @@ class RenderCachedParagraph extends RenderBox
   double computeMaxIntrinsicHeight(double width) => _heightAtWidth(width);
 
   double _heightAtWidth(double width) =>
-      ParagraphLayoutCache.obtain(_result, _env, 0, width).size.height;
+      ParagraphLayoutCache.obtain(_result.layoutData!, _env, 0, width).size.height;
 
   @override
   double? computeDistanceToActualBaseline(TextBaseline baseline) {

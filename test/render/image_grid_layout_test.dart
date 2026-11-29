@@ -29,6 +29,16 @@ void main() {
     expect(cols[2].map((e) => e.$1), [2]);
   });
 
+  test('窄内容区使用两列，宽内容区保留数量与声明规则', () {
+    for (final width in [320.0, 390.0, 599.0]) {
+      expect(gridColumnCount(12, 3, availableWidth: width), 2);
+      expect(gridColumnCount(3, 2, availableWidth: width), 2);
+    }
+    expect(gridColumnCount(12, 2, availableWidth: 600), 3);
+    expect(gridColumnCount(4, 2, availableWidth: 800), 2);
+    expect(gridColumnCount(12, 4, availableWidth: 1000), 4);
+  });
+
   test('等高化:各列总高(含间距)完全一致,底边平齐', () {
     const colWidth = 200.0;
     const spacing = 6.0;

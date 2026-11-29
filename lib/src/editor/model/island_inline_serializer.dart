@@ -25,7 +25,9 @@ String serializeImageRun(ImageRun img) {
   if (scale != null && scale > 0 && scale != 100 && size.isNotEmpty) {
     size = '$size, ${scale.round()}%';
   }
-  return '![${img.alt}$size]($src)';
+  final markdown = '![${img.alt}$size]($src)';
+  final href = img.linkHref;
+  return href == null || href.isEmpty ? markdown : '[$markdown]($href)';
 }
 
 /// 岛化段落的 inline 序列化(可能含 LinkRun/ImageRun 等白名单外节点 ——

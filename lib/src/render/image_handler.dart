@@ -125,8 +125,9 @@ class GridTileScope extends InheritedWidget {
   @override
   bool updateShouldNotify(GridTileScope oldWidget) => false;
 }
-/// 链接内图片作用域 —— `<a href><img></a>`(非 lightbox)形态,flattener
-/// 用它包住 imageContentBuilder 的产物,把外层链接的点击回调递给图片。
+/// 链接内图片作用域 —— `<a href><img></a>`(非 lightbox)形态,
+/// flattener、网格和宿主轮播用它包住 imageContentBuilder 的产物,
+/// 把外层链接的点击回调递给图片。
 ///
 /// 图片是 WidgetSpan,不吃 TextSpan 的链接 recognizer;主项目的图片
 /// widget 据此把单击改为打开链接(对齐网页端:链接包图点击跳链接,

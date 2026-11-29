@@ -535,6 +535,7 @@ class ImageRun extends InlineNode {
     this.height,
     this.indexInPost = 0,
     this.lightboxUrl,
+    this.linkHref,
     this.origSrc,
     this.scale,
     this.previewImageIndex,
@@ -588,6 +589,10 @@ class ImageRun extends InlineNode {
   /// null 表示这不是 lightbox 图片(直接 `<img>`),[src] 已经是显示用
   /// 的最佳 URL。主项目点击放大时优先用 lightboxUrl,fallback 到 src。
   final String? lightboxUrl;
+
+  /// 图片容器拆壳后保留的普通链接地址，与 lightbox 原图地址分开。
+  /// 行内链接仍由外层 LinkRun 承载；网格、figure 等仅收集图片的路径用此字段。
+  final String? linkHref;
 
   /// 当前缩放档百分比(100/75/50…),仅**客户端 cook 预览形态**且 raw 里
   /// 写了 `![alt|WxH, 75%](upload://…)` 或注入了 image-controls 控件时有值。
@@ -673,6 +678,7 @@ class ImageRun extends InlineNode {
         height: height ?? this.height,
         indexInPost: indexInPost,
         lightboxUrl: lightboxUrl ?? this.lightboxUrl,
+        linkHref: linkHref,
         origSrc: origSrc,
         scale: scale ?? this.scale,
         previewImageIndex: previewImageIndex,
@@ -702,6 +708,7 @@ class ImageRun extends InlineNode {
         height: height,
         indexInPost: indexInPost,
         lightboxUrl: lightboxUrl ?? this.lightboxUrl,
+        linkHref: linkHref,
         origSrc: origSrc,
         scale: scale,
         previewImageIndex: previewImageIndex,
@@ -727,6 +734,7 @@ class ImageRun extends InlineNode {
           height == other.height &&
           indexInPost == other.indexInPost &&
           lightboxUrl == other.lightboxUrl &&
+          linkHref == other.linkHref &&
           origSrc == other.origSrc &&
           scale == other.scale &&
           previewImageIndex == other.previewImageIndex &&
@@ -748,6 +756,7 @@ class ImageRun extends InlineNode {
       height,
       indexInPost,
       lightboxUrl,
+      linkHref,
       origSrc,
       scale,
       previewImageIndex,

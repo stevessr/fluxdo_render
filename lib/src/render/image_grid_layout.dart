@@ -1,15 +1,20 @@
-/// 瀑布流分列算法(官方 columns.js 对齐)—— 阅读端 buildImageGrid 与
-/// 编辑器 EditorImageGrid 共用。
+/// 阅读端图片网格的分列、分配与等高布局。
 library;
 
 import '../node/inline_node.dart';
 
 /// 官方 count():2/4 张 2 列,其余 3 列;显式 ≥3 列(web 已分列的
-/// cooked 形态)尊重。调用方保证 images.length ≥ 2。
-int gridColumnCount(int imageCount, int declaredColumns) =>
-    declaredColumns >= 3
-        ? declaredColumns.clamp(3, 6)
-        : ((imageCount == 2 || imageCount == 4) ? 2 : 3);
+/// cooked 形态)尊重。窄于 600 逻辑像素的内容区最多两列，手机、分屏、
+/// 桌面窄窗使用相同规则。调用方保证 images.length ≥ 2。
+int gridColumnCount(
+  int imageCount,
+  int declaredColumns, {
+  double availableWidth = double.infinity,
+}) => availableWidth < 600
+    ? 2
+    : declaredColumns >= 3
+    ? declaredColumns.clamp(3, 6)
+    : ((imageCount == 2 || imageCount == 4) ? 2 : 3);
 
 /// 最短列贪心分配(官方 _distributeEvenly):按宽高比累计列高,逐图放
 /// 最短列。返回每列的 (原始 index, ImageRun) 列表 —— index 供编辑器

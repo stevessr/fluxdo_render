@@ -541,9 +541,7 @@ class ParagraphParser {
                 // 退回 _parseBlocks 递归内部块级,避免丢内容。
                 out.addAll(_parseFigure(node, nextId, nextImageIndex));
               case 'picture':
-                // 块级 <picture>(响应式图片)。fwfh 不认 picture,只渲染内部
-                // <img> fallback、忽略 <source srcset>。拆壳同此:优先内部 img,
-                // 无 img 时取首个 <source srcset> 的首个 URL → 单图 ParagraphNode。
+                // 块级 <picture>：保留 img 元数据，SVG source 优先于备用图。
                 out.addAll(_parsePictureBlock(node, nextId, nextImageIndex));
               case 'svg':
                 // 内容型 svg(有 viewBox 或显式宽高,且非 d-icon)→ SvgNode;
@@ -1456,7 +1454,7 @@ class ParagraphParser {
     final img = wrapperEl.querySelector('a.lightbox > img') ??
         wrapperEl.querySelector('img');
     if (img == null) return null;
-    return _imageRunFromImg(img, nextImageIndex);
+    return _imageRunFromImg(img, nextImageIndex, preserveLink: true);
   }
 
   ImageRun? _imageRunFromLightboxAnchor(
@@ -1569,8 +1567,8 @@ class ParagraphParser {
     return out;
   }
 
-  /// 解析块级 `<picture>` 为 BlockNode 序列。优先内部 `<img>`(浏览器/fwfh 的
-  /// fallback 渲染对象);无 img 时取首个 `<source srcset>` 的首个 URL。
+  /// 解析块级 `<picture>` 为 BlockNode 序列，通过 img 入口选择 SVG source；
+  /// 无 img 时取首个 `<source srcset>` 的首个 URL。
   /// 产单图 image-only ParagraphNode;都取不到则空(容错跳过)。
   List<BlockNode> _parsePictureBlock(
     dom.Element pictureEl,
@@ -1586,7 +1584,7 @@ class ParagraphParser {
     if (run == null) {
       final img = pictureEl.querySelector('img');
       if (img != null && !_isSkipImage(img)) {
-        run = _imageRunFromImg(img, nextImageIndex);
+        run = _imageRunFromImg(img, nextImageIndex, preserveLink: true);
       }
     }
     if (run == null) {
@@ -1596,6 +1594,7 @@ class ParagraphParser {
           src: candidates.first.url,
           indexInPost: nextImageIndex(),
           srcset: candidates,
+          linkHref: _imageLinkHref(pictureEl),
         );
       }
     }
@@ -1652,7 +1651,7 @@ class ParagraphParser {
     for (final img in figureEl.querySelectorAll('img')) {
       if (consumed.contains(img)) continue;
       if (inFigcaption(img) || _isSkipImage(img)) continue;
-      final run = _imageRunFromImg(img, nextImageIndex);
+      final run = _imageRunFromImg(img, nextImageIndex, preserveLink: true);
       if (run != null) {
         images.add(run);
         consumed.add(img);
@@ -1667,6 +1666,7 @@ class ParagraphParser {
             src: candidates.first.url,
             indexInPost: nextImageIndex(),
             srcset: candidates,
+            linkHref: _imageLinkHref(pic),
           ));
         }
       }
@@ -1674,8 +1674,20 @@ class ParagraphParser {
     return images;
   }
 
+  /// 容器直接收集图片时，外层 a 不会再被解析成 LinkRun，需单独保留。
+  /// 遇到最近的 a 即停止，lightbox 和空链接都不能继承更外层链接。
+  String? _imageLinkHref(dom.Element image) {
+    for (var parent = image.parent; parent != null; parent = parent.parent) {
+      if (parent.localName != 'a') continue;
+      if (parent.classes.contains('lightbox')) return null;
+      final href = parent.attributes['href']?.trim();
+      return href == null || href.isEmpty ? null : href;
+    }
+    return null;
+  }
+
   /// 从一个普通 `<img>` 元素提 ImageRun(src/alt/width/height + indexInPost)。
-  /// src 为空时尝试父级 `<picture>` 的 source srcset,仍无地址才返回 null。
+  /// `<picture>` 的 SVG source 优先于备用图；无 src 时也从 source 补地址。
   /// emoji / skip 判定由调用方负责。
   ///
   /// **客户端 cook 预览形态**:raw 里的 `upload://` 图被 cook 成
@@ -1689,8 +1701,9 @@ class ParagraphParser {
   /// (legacy 引擎渲染控件 HTML 原文,新引擎结构化后由渲染层出原生控件)。
   ImageRun? _imageRunFromImg(
     dom.Element img,
-    int Function() nextImageIndex,
-  ) {
+    int Function() nextImageIndex, {
+    bool preserveLink = false,
+  }) {
     var src = img.attributes['src']?.trim() ?? '';
     final origSrc = img.attributes['data-orig-src']?.trim();
     if (origSrc != null && origSrc.startsWith('upload://')) {
@@ -1698,26 +1711,38 @@ class ParagraphParser {
     }
     var srcset = _parseSrcset(img.attributes['srcset']);
     final picture = img.parent;
-    if (src.isEmpty && picture != null && picture.localName == 'picture') {
-      // 红包等动态卡片只在 <source> 声明 SVG 地址,<img> 仅提供尺寸/alt。
-      // 在共同入口补地址,让链接、段落、figure 和块级 picture 一致处理,
-      // 并保留 <img> 元数据及全帖图片序号。
-      srcset = _pictureSourceSrcset(picture);
-      if (srcset.isNotEmpty) src = srcset.first.url;
+    var usesPictureSource = false;
+    if (picture != null && picture.localName == 'picture') {
+      // 服务端可能把 img 替换成上传时的 CDN 快照，实时数据仍在 SVG source。
+      // 支持 SVG 时遵循 picture 的来源优先级，同时保留 img 的尺寸和 alt。
+      final candidates = _pictureSourceSrcset(
+        picture,
+        svgOnly: src.isNotEmpty,
+      );
+      if (candidates.isNotEmpty) {
+        srcset = candidates;
+        src = candidates.first.url;
+        usesPictureSource = true;
+      }
     }
     if (src.isEmpty) return null;
     final alt = img.attributes['alt']?.trim() ?? '';
     final w = double.tryParse(img.attributes['width'] ?? '');
     final h = double.tryParse(img.attributes['height'] ?? '');
     final controls = _imageControlsOf(img);
-    final dominant = img.attributes['data-dominant-color']?.trim();
-    final base62 = img.attributes['data-base62-sha1']?.trim();
+    final dominant = usesPictureSource
+        ? null
+        : img.attributes['data-dominant-color']?.trim();
+    final base62 = usesPictureSource
+        ? null
+        : img.attributes['data-base62-sha1']?.trim();
     return ImageRun(
       src: src,
       alt: alt,
       width: w,
       height: h,
       indexInPost: nextImageIndex(),
+      linkHref: preserveLink ? _imageLinkHref(img) : null,
       origSrc: (origSrc == null || origSrc.isEmpty) ? null : origSrc,
       scale: controls?.scale,
       previewImageIndex: controls?.imageIndex,
@@ -1809,9 +1834,32 @@ class ParagraphParser {
 
   /// 取 `<picture>` 内首个 `<source srcset>` 的候选档位列表(结构化,
   /// 保留倍率描述符)。无 source/srcset 返回空列表。
-  List<ImageSrcsetCandidate> _pictureSourceSrcset(dom.Element pictureEl) {
-    final source = pictureEl.querySelector('source');
-    return _parseSrcset(source?.attributes['srcset']);
+  List<ImageSrcsetCandidate> _pictureSourceSrcset(
+    dom.Element pictureEl, {
+    bool svgOnly = false,
+  }) {
+    for (final source in pictureEl.children.where(
+      (el) => el.localName == 'source',
+    )) {
+      // 带 media 的来源需要布局/主题求值，解析阶段不能无条件选用。
+      final media = source.attributes['media']?.trim() ?? '';
+      if (media.isNotEmpty && media != 'all') continue;
+      final candidates = _parseSrcset(source.attributes['srcset']);
+      if (candidates.isEmpty) continue;
+      if (svgOnly) {
+        final type = source.attributes['type']?.trim().toLowerCase() ?? '';
+        final isSvg =
+            type == 'image/svg+xml' ||
+            (type.isEmpty &&
+                candidates.every(
+                  (candidate) => Uri.tryParse(candidate.url)
+                      ?.path.toLowerCase().endsWith('.svg') == true,
+                ));
+        if (!isSvg) continue;
+      }
+      return candidates;
+    }
+    return const [];
   }
 
   /// figcaption 文本 → 居中小字 ParagraphNode(对齐浏览器图注视觉:0.833x +
@@ -1896,7 +1944,7 @@ class ParagraphParser {
     for (final img in gridEl.querySelectorAll('img')) {
       if (consumedImgs.contains(img)) continue;
       if (_isSkipImage(img)) continue;
-      final run = _imageRunFromImg(img, nextImageIndex);
+      final run = _imageRunFromImg(img, nextImageIndex, preserveLink: true);
       if (run != null) images.add(run);
     }
 
@@ -2156,6 +2204,14 @@ class ParagraphParser {
   /// - 含 <video> 的 div / 裸 video:src=首个 source[src] 或 video[src]，
   ///   poster=video[poster]，width/height=video 属性，mime=source[type]。
   VideoNode _parseVideo(dom.Element el, String Function() nextId) {
+    var livePhoto = false;
+    for (dom.Element? parent = el; parent != null; parent = parent.parent) {
+      if (parent.classes.contains('d-wrap') &&
+          parent.attributes['data-wrap'] == 'live-photo') {
+        livePhoto = true;
+        break;
+      }
+    }
     final tag = el.localName?.toLowerCase() ?? '';
     // 形态 1：placeholder 容器(自身或后代不含真 <video>，src 在 data-* 上)
     final isDiv = tag == 'div';
@@ -2210,6 +2266,7 @@ class ParagraphParser {
       mime: (mime == null || mime.isEmpty) ? null : mime,
       loop: loop,
       origSrc: (origSrc == null || origSrc.isEmpty) ? null : origSrc,
+      livePhoto: livePhoto && poster != null && src.isNotEmpty,
     );
   }
 
