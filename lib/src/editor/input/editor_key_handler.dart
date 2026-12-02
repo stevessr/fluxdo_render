@@ -158,6 +158,12 @@ KeyEventResult handleEditorKeyEvent(
     case LogicalKeyboardKey.digit4 when primary && pressed.isAltPressed:
       state.setHeading(4);
       onEdited();
+    case LogicalKeyboardKey.digit5 when primary && pressed.isAltPressed:
+      state.setHeading(5);
+      onEdited();
+    case LogicalKeyboardKey.digit6 when primary && pressed.isAltPressed:
+      state.setHeading(6);
+      onEdited();
     // ---- 剪贴板 ----
     case LogicalKeyboardKey.keyC when primary:
       if (onClipboardCopy == null) {

@@ -1307,12 +1307,17 @@ class EditorState extends ChangeNotifier {
     block as TextBlock;
 
     if (pos.offset == 0) {
+      // 块首先降级列表项、标题或容器，再考虑与上一块合并。
       if (block.isListItem) {
         if (block.depth > 0) {
           _updateBlockAttrs(i, block.copyWith(depth: block.depth - 1));
         } else {
           _updateBlockAttrs(i, block.asParagraph());
         }
+        return;
+      }
+      if (block.isHeading) {
+        _updateBlockAttrs(i, block.asParagraph());
         return;
       }
       if (block.containers.isNotEmpty) {
@@ -1432,6 +1437,37 @@ class EditorState extends ChangeNotifier {
         block.containers.isNotEmpty) {
       splitBlock();
       return;
+    }
+    // 软换行模式下，若光标停在软换行产生的空行（紧跟 '\n' 且当前行无字符），
+    // 再次回车转为真正分段：移除多余的分隔 '\n' 后 splitBlock，让移动端无
+    // Shift+Enter 时也能自然另起段落。
+    if (sel!.isCollapsed) {
+      final offset = sel.extent.offset;
+      final text = block.content.text;
+      if (offset > 0 &&
+          text[offset - 1] == '\n' &&
+          (offset == text.length || text[offset] == '\n')) {
+        runAtomicEdit(() {
+          final idx = indexOfBlock(block.id);
+          if (idx < 0) return;
+          final cur = _blocks[idx] as TextBlock;
+          final newBlocks = [..._blocks];
+          newBlocks[idx] = cur.copyWith(
+            content: cur.content.delete(offset - 1, offset),
+          );
+          _commit(
+            newBlocks,
+            EditorSelection.collapsed(
+              EditorPosition(blockId: block.id, offset: offset - 1),
+            ),
+            sealBeforeCommit: true,
+            intent: const EditorStructureIntent('backspace'),
+            groupWithPrevious: false,
+          );
+          splitBlock();
+        });
+        return;
+      }
     }
     insertText('\n');
   }
@@ -1668,19 +1704,59 @@ class EditorState extends ChangeNotifier {
       return;
     }
 
+    // 区间 toggle 支持单块和跨块文本选区。
     final norm = normalizedSelection()!;
     final (from, to) = norm;
-    if (from.blockId != to.blockId) return;
-    final i = indexOfBlock(from.blockId);
-    if (i < 0) return;
-    final block = _blocks[i];
-    if (block is! TextBlock) return;
+    final fromIdx = indexOfBlock(from.blockId);
+    final toIdx = indexOfBlock(to.blockId);
+    if (fromIdx < 0 || toIdx < 0) return;
+    if (fromIdx == toIdx) {
+      final block = _blocks[fromIdx];
+      if (block is! TextBlock) return;
+      if (documentBinding == null) sealHistory();
+      final newBlocks = [..._blocks];
+      newBlocks[fromIdx] = block.copyWith(
+        content: block.content.toggleMarkInRange(from.offset, to.offset, kind),
+      );
+      _commit(
+        newBlocks,
+        sel,
+        sealBeforeCommit: true,
+        intent: const EditorStructureIntent('toggleMark'),
+        groupWithPrevious: false,
+      );
+      sealHistory();
+      return;
+    }
+    // 跨块选区:收集各文本块内的非空覆盖区间，全覆盖则移除，否则统一施加。
+    final targets = <(int index, TextBlock block, int start, int end)>[];
+    for (var i = fromIdx; i <= toIdx; i++) {
+      final block = _blocks[i];
+      if (block is! TextBlock) continue;
+      final start = i == fromIdx ? from.offset.clamp(0, block.content.length) : 0;
+      final end = i == toIdx
+          ? to.offset.clamp(0, block.content.length)
+          : block.content.length;
+      if (start < end) {
+        targets.add((i, block, start, end));
+      }
+    }
+    if (targets.isEmpty) return;
+    final allMarked = targets.every(
+      (t) => t.$2.content.isRangeFullyMarked(t.$3, t.$4, kind),
+    );
     if (documentBinding == null) sealHistory();
     final newBlocks = [..._blocks];
-    newBlocks[i] = block.copyWith(
-      content: block.content.toggleMarkInRange(from.offset, to.offset, kind),
-    );
-    _commit(newBlocks, sel,
+    for (final (index, block, start, end) in targets) {
+      newBlocks[index] = block.copyWith(
+        content: allMarked
+            ? block.content.removeMark(start, end, kind)
+            : block.content.applyMark(start, end, kind),
+      );
+    }
+    _commit(
+      newBlocks,
+      sel,
       sealBeforeCommit: true,
       intent: const EditorStructureIntent('toggleMark'),
       groupWithPrevious: false,
@@ -1853,11 +1929,95 @@ class EditorState extends ChangeNotifier {
     sealHistory();
   }
 
-  void setHeading(int? level) => _mapSelectedTextBlocks(
-    (b) => level == null ? b.asParagraph() : b.asHeading(level),
-  );
+  /// 若选区落在单个含软换行 `\n` 的文本块内、且覆盖的逻辑行严格小于整块，
+  /// 则先按逻辑行边界拆分该块（移除分隔 `\n`），使后续块级命令仅作用于当前行。
+  /// 必须在 [runAtomicEdit] 内调用。
+  void _isolateSelectedSoftLines() {
+    final sel = _selection;
+    if (sel == null || !sel.isSingleBlock) return;
+    final norm = normalizedSelection();
+    if (norm == null) return;
+    final block = textBlockById(norm.$1.blockId);
+    if (block == null) return;
+    final text = block.content.text;
+    if (!text.contains('\n')) return;
+    final from = norm.$1.offset.clamp(0, text.length);
+    final to = norm.$2.offset.clamp(0, text.length);
+    final lineStart = from == 0 ? 0 : text.lastIndexOf('\n', from - 1) + 1;
+    final nlAfter = text.indexOf('\n', to);
+    final lineEnd = nlAfter < 0 ? text.length : nlAfter;
+    if (lineStart == 0 && lineEnd == text.length) return;
 
-  void toggleHeading(int level) {
+    final reversed = sel.base.offset > sel.extent.offset;
+    final targetBlockId = block.id;
+
+    // 1. 先切开当前行之后的软行
+    if (lineEnd < text.length) {
+      final idx = indexOfBlock(targetBlockId);
+      final cur = _blocks[idx] as TextBlock;
+      final nextBlocks = [..._blocks];
+      nextBlocks[idx] = cur.copyWith(
+        content: cur.content.delete(lineEnd, lineEnd + 1),
+      );
+      _commit(
+        nextBlocks,
+        EditorSelection.collapsed(
+          EditorPosition(blockId: targetBlockId, offset: lineEnd),
+        ),
+        sealBeforeCommit: true,
+        intent: const EditorStructureIntent('deleteForward'),
+        groupWithPrevious: false,
+      );
+      splitBlock();
+    }
+
+    // 2. 再切开当前行之前的软行，使目标行成为独立新块
+    var activeBlockId = targetBlockId;
+    if (lineStart > 0) {
+      final idx = indexOfBlock(targetBlockId);
+      final cur = _blocks[idx] as TextBlock;
+      final nextBlocks = [..._blocks];
+      nextBlocks[idx] = cur.copyWith(
+        content: cur.content.delete(lineStart - 1, lineStart),
+      );
+      _commit(
+        nextBlocks,
+        EditorSelection.collapsed(
+          EditorPosition(blockId: targetBlockId, offset: lineStart - 1),
+        ),
+        sealBeforeCommit: true,
+        intent: const EditorStructureIntent('backspace'),
+        groupWithPrevious: false,
+      );
+      splitBlock();
+      activeBlockId = _selection!.extent.blockId;
+    }
+
+    // 3. 将选区平移到目标块内
+    final relFrom = from - lineStart;
+    final relTo = to - lineStart;
+    _selection = EditorSelection(
+      base: EditorPosition(
+        blockId: activeBlockId,
+        offset: reversed ? relTo : relFrom,
+      ),
+      extent: EditorPosition(
+        blockId: activeBlockId,
+        offset: reversed ? relFrom : relTo,
+      ),
+    );
+  }
+
+  /// 软换行段内仅修改选区覆盖的逻辑行。level 为 null 时恢复正文。
+  void setHeading(int? level) => runAtomicEdit(() {
+    _isolateSelectedSoftLines();
+    _mapSelectedTextBlocks(
+      (b) => level == null ? b.asParagraph() : b.asHeading(level),
+    );
+  });
+
+  void toggleHeading(int level) => runAtomicEdit(() {
+    _isolateSelectedSoftLines();
     final range = _selectedTextBlockRange();
     if (range == null) return;
     final all = _blocks
@@ -1866,10 +2026,13 @@ class EditorState extends ChangeNotifier {
         .toList();
     if (all.isEmpty) return;
     final isAll = all.every((b) => b.isHeading && b.headingLevel == level);
-    setHeading(isAll ? null : level);
-  }
+    _mapSelectedTextBlocks(
+      (b) => isAll ? b.asParagraph() : b.asHeading(level),
+    );
+  });
 
-  void toggleList({required bool ordered}) {
+  void toggleList({required bool ordered}) => runAtomicEdit(() {
+    _isolateSelectedSoftLines();
     final range = _selectedTextBlockRange();
     if (range == null) return;
     final all = _blocks
@@ -1881,8 +2044,9 @@ class EditorState extends ChangeNotifier {
     _mapSelectedTextBlocks(
       (b) => isAll ? b.asParagraph() : b.asListItem(ordered: ordered),
     );
-  }
+  });
 
+  /// 列表项缩进上限为前一相邻列表项的深度加一。
   void indentListItem() {
     final sel = _selection;
     if (sel == null || !sel.isCollapsed) return;
@@ -1910,7 +2074,9 @@ class EditorState extends ChangeNotifier {
     }
   }
 
-  void toggleQuote() {
+  /// 选区内所有文本块已在引用中时移除各自最内侧的引用，否则共同包一层引用。
+  void toggleQuote() => runAtomicEdit(() {
+    _isolateSelectedSoftLines();
     final range = _selectedTextBlockRange();
     if (range == null) return;
     final all = _blocks
@@ -1929,13 +2095,14 @@ class EditorState extends ChangeNotifier {
       }
       return b.copyWith(containers: [newFrame, ...b.containers]);
     });
-  }
+  });
 
-  void wrapInContainer(ContainerFrame frame) {
+  void wrapInContainer(ContainerFrame frame) => runAtomicEdit(() {
+    _isolateSelectedSoftLines();
     _mapSelectedTextBlocks(
       (b) => b.copyWith(containers: [frame, ...b.containers]),
     );
-  }
+  });
 
   void updateContainerFrame(String groupId, ContainerFrame newFrame) {
     assert(newFrame.groupId == groupId, '保持 groupId 才能不破坏分组');
@@ -2360,6 +2527,7 @@ class EditorState extends ChangeNotifier {
     sealHistory();
   }
 
+  /// 纯文本粘贴降级时保留段内换行，同时识别基础块级前缀。
   void pastePlainText(String text) {
     if (documentBinding != null && !_atomicEditActive) {
       return runAtomicEdit(() => pastePlainText(text));
@@ -2368,9 +2536,36 @@ class EditorState extends ChangeNotifier {
         .replaceAll('\r\n', '\n')
         .replaceAll('\r', '\n');
     if (sanitized.isEmpty) return;
-    final paras = sanitized.split('\n\n');
+    final blocks = <EditorBlock>[];
     var n = 0;
-    pasteBlocks([for (final p in paras) _paragraphFromMarkdown('p_${n++}', p)]);
+    final hrRe = RegExp(r'^\s*(-{3,}|\*{3,}|_{3,})\s*$');
+    final blockLineRe = RegExp(r'^(#{1,6} |[-*] |\d{1,9}[.)] |> )');
+    // 双换行分段；段内遇到单行分隔线或连续块级前缀时逐行拆块，
+    // 避免单换行模板被整体揉进首行并触发不必要的反斜杠转义。
+    for (final para in sanitized.split('\n\n')) {
+      final lines = para.split('\n');
+      final buf = <String>[];
+      void flushBuf() {
+        if (buf.isEmpty) return;
+        blocks.add(_paragraphFromMarkdown('p_${n++}', buf.join('\n')));
+        buf.clear();
+      }
+      for (final line in lines) {
+        if (hrRe.hasMatch(line)) {
+          flushBuf();
+          final id = 'p_${n++}';
+          blocks.add(IslandBlock(id: id, node: HorizontalRuleNode(id: id)));
+        } else if (blockLineRe.hasMatch(line)) {
+          flushBuf();
+          blocks.add(_paragraphFromMarkdown('p_${n++}', line));
+        } else {
+          buf.add(line);
+        }
+      }
+      flushBuf();
+    }
+    if (blocks.isEmpty) return;
+    pasteBlocks(blocks);
   }
 
   static TextBlock _paragraphFromMarkdown(String id, String source) {

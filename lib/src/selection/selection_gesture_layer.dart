@@ -529,6 +529,7 @@ class _SelectionGestureLayerState extends State<SelectionGestureLayer>
   @override
   Widget build(BuildContext context) {
     super.build(context); // AutomaticKeepAliveClientMixin:拖拽期间保活本 chunk
+    final gestureSettings = MediaQuery.maybeGestureSettingsOf(context);
     return RawGestureDetector(
       behavior: HitTestBehavior.translucent,
       gestures: {
@@ -543,6 +544,7 @@ class _SelectionGestureLayerState extends State<SelectionGestureLayer>
               ),
               (r) {
                 r
+                  ..gestureSettings = gestureSettings
                   ..onTapTrackStart = _onTapTrackStart
                   ..onTapTrackReset = _onTapTrackReset
                   ..onCancel = _cancelSelection
@@ -567,6 +569,7 @@ class _SelectionGestureLayerState extends State<SelectionGestureLayer>
               ),
               (r) {
                 r
+                  ..gestureSettings = gestureSettings
                   ..onLongPressStart = _onLongPressStart
                   ..onLongPressMoveUpdate = _onLongPressMoveUpdate
                   ..onLongPressEnd = _onLongPressEnd
@@ -589,6 +592,7 @@ class _SelectionGestureLayerState extends State<SelectionGestureLayer>
               ),
               (r) {
                 r
+                  ..gestureSettings = gestureSettings
                   // SDK 仅 iOS false;我们全平台 false:详情页外层有 AI 横滑
                   // PageView,eager 抢横向拖会吃掉翻页手势(有意偏离)。
                   ..eagerVictoryOnDrag = false

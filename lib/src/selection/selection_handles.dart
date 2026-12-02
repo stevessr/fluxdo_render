@@ -197,6 +197,8 @@ class SelectionHandlesController {
                 GestureRecognizerFactoryWithHandlers<
                   _HandlePanGestureRecognizer
                 >(_HandlePanGestureRecognizer.new, (recognizer) {
+                  recognizer.gestureSettings =
+                      MediaQuery.maybeGestureSettingsOf(ctx);
                   recognizer.onStart = (d) =>
                       _onDragStart(side, d.globalPosition);
                   recognizer.onUpdate = (d) => _onDragUpdate(d.delta);

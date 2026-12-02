@@ -164,16 +164,20 @@ void main() {
             reason: '光标前的软行内已有内容');
       });
 
-      test('hr/callout 是整块换岛语义,只认真正的块首,软行不触发', () {
+      test('hr/callout 在软行行首触发时自动拆块并保留前文', () {
         var s = empty();
         s.insertText('a\n');
-        expect(type(s, '--- '), InputRuleOutcome.none,
-            reason: 'hrRequest 会清整块,软行触发会吞掉前文');
-        expect(first(s).content.text, 'a\n--- ');
+        expect(type(s, '--- '), InputRuleOutcome.hrRequest);
+        expect(s.blocks, hasLength(2));
+        expect((s.blocks[0] as TextBlock).content.text, 'a');
+        expect((s.blocks[1] as TextBlock).content.text, '');
 
         s = empty();
         s.insertText('a\n');
-        expect(type(s, '[!note] '), InputRuleOutcome.none);
+        expect(type(s, '[!note] '), InputRuleOutcome.calloutRequest);
+        expect(s.blocks, hasLength(2));
+        expect((s.blocks[0] as TextBlock).content.text, 'a');
+        expect((s.blocks[1] as TextBlock).content.text, '');
       });
 
       test('软行触发的 undo 一步回到分裂前的字面文本', () {

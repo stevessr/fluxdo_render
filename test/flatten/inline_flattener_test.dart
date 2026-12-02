@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fluxdo_render/src/flatten/inline_flattener.dart';
 import 'package:fluxdo_render/src/flatten/soft_break.dart';
 import 'package:fluxdo_render/src/node/inline_node.dart';
+import 'package:fluxdo_render/src/render/link_handler.dart';
 
 void main() {
   const flattener = InlineFlattener();
@@ -103,6 +104,54 @@ void main() {
   });
 
   group('LinkRun', () {
+    testWidgets('宿主可分别处理正文链接的主键、中键和右键菜单', (tester) async {
+      const url = 'https://example.com';
+      String? primary, alternate;
+      Offset? menuAt;
+      late FlattenResult result;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Center(
+            child: AlternateLinkScope(
+              onOpen: (_, href) => alternate = href,
+              onMenu: (_, href, position) {
+                expect(href, url);
+                menuAt = position;
+              },
+              child: Builder(builder: (context) {
+                result = flattener.flatten(
+                  [const LinkRun(href: url, children: [TextRun('example')])],
+                  baseStyle,
+                  context: context,
+                  linkHandler: (_, href) => primary = href,
+                );
+                result.mount.attach(context);
+                return Text.rich(result.span, key: const ValueKey('link'));
+              }),
+            ),
+          ),
+        ),
+      );
+      final at = tester.getCenter(find.byKey(const ValueKey('link')));
+      final middle = await tester.startGesture(
+        at, kind: PointerDeviceKind.mouse, buttons: kMiddleMouseButton,
+      );
+      await middle.up();
+      expect(alternate, url);
+      expect(primary, isNull);
+      final secondary = await tester.startGesture(
+        at, kind: PointerDeviceKind.mouse, buttons: kSecondaryMouseButton,
+      );
+      await secondary.up();
+      expect(menuAt, at);
+      expect(primary, isNull);
+      await tester.tapAt(at);
+      expect(primary, url);
+      for (final recognizer in result.recognizers) {
+        recognizer.dispose();
+      }
+    });
+
     testWidgets('有 context 时产生 TapGestureRecognizer', (tester) async {
       late BuildContext capturedContext;
       await tester.pumpWidget(

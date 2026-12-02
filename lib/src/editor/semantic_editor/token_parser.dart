@@ -309,6 +309,46 @@ class SemanticTokenParser {
         _push(schema.create(type, attrs: a, marks: _top.marks));
         continue;
       }
+      if (type == 'link_open' &&
+          (_attr(t, 'class') as String? ?? '')
+              .split(' ')
+              .contains('hashtag-cooked')) {
+        var depth = 1;
+        var end = i + 1;
+        for (; end < tokens.length; end++) {
+          final kind = tokens[end]['type'] as String;
+          if (kind == 'link_open') depth++;
+          if (kind == 'link_close') {
+            depth--;
+            if (depth == 0) break;
+          }
+        }
+        if (end == tokens.length) {
+          throw SemanticCodecUnsupported('hashtag-cooked 未闭合');
+        }
+        final a = _sourceAttrs(t);
+        final innerText = tokens
+            .sublist(i + 1, end)
+            .where((v) => v['type'] == 'text')
+            .map((v) => v['content'] as String? ?? '')
+            .join()
+            .trim();
+        final ref = (a['data-ref'] as String?) ??
+            (a['data-slug'] as String?) ??
+            innerText.replaceFirst(RegExp(r'^#'), '');
+        if (ref.isEmpty) {
+          throw SemanticCodecUnsupported('非法 hashtag-cooked 引用');
+        }
+        _push(
+          schema.create(
+            'hashtag',
+            attrs: {...a, 'ref': ref, 'href': a['href'] ?? ''},
+            marks: _top.marks,
+          ),
+        );
+        i = end;
+        continue;
+      }
       if (type == 'mention_open' || type == 'span_open') {
         var end = tokens.indexWhere(
           (v) => v['type'] == type.replaceFirst('_open', '_close'),
@@ -436,6 +476,32 @@ class SemanticTokenParser {
             ..._sourceAttrs(children.single as Map),
             'literalSource': value,
           });
+        } else if (children.isNotEmpty &&
+            children.every(
+              (c) => c['type'] == 'text' || c['type'] == 'softbreak',
+            )) {
+          // 整段仅含字面文本与软换行（如模板多行占位符），每行均已由 tokenizer
+          // 确认为纯文本，保留 literalSource 避免切源码时凭空多出反斜杠。
+          for (final child in children) {
+            final c = child as Map;
+            if (c['type'] == 'softbreak') {
+              _push(
+                schema.create(
+                  'hard_break',
+                  attrs: {'soft': true},
+                  marks: _top.marks,
+                ),
+              );
+            } else {
+              final line = c['content'] as String? ?? '';
+              if (line.isEmpty) continue;
+              final attrs = _sourceAttrs(c);
+              if (!line.contains(RegExp(r'[<>\r\n]'))) {
+                attrs['literalSource'] = line;
+              }
+              _text(line, attrs);
+            }
+          }
         } else {
           _parse(children);
         }
@@ -705,6 +771,10 @@ class SemanticTokenParser {
   String _stripNewline(String s) =>
       s.endsWith('\n') ? s.substring(0, s.length - 1) : s;
   void _html(String value) {
+    // 行内 HTML 注释在 Discourse cook 输出中会被移除，跳过可避免模板中的提示注释阻断导入。
+    if (RegExp(r'^<!--[\s\S]*?-->$').hasMatch(value)) {
+      return;
+    }
     final opening = RegExp(
       r'^<([a-z]+)(\s[^>]*)?/?>$',
       caseSensitive: false,

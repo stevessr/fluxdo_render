@@ -365,9 +365,11 @@ class FluxdoEditor extends StatefulWidget {
     this.onLinkCaret,
     this.onIslandSelected,
     this.keyEventInterceptor,
+    this.onImeNewline,
     this.virtualPointer,
     this.contentActions,
     this.objectToolbarManaged = false,
+    this.suppressSelectionHandles = false,
     this.emptyParagraphHint,
     this.emptyParagraphHintKey,
     this.showTrailingParagraph = false,
@@ -393,6 +395,10 @@ class FluxdoEditor extends StatefulWidget {
 
   /// 宿主提供统一对象工具栏时，隐藏块内重复的操作浮层。
   final bool objectToolbarManaged;
+
+  /// 宿主展开浮层面板（如工具面板、表情面板）时抑制编辑器根 Overlay 的
+  /// 光标/选区拖柄与气泡，防止手柄穿透浮在面板上方。
+  final bool suppressSelectionHandles;
   final String? emptyParagraphHint;
   final Key? emptyParagraphHintKey;
   final bool showTrailingParagraph;
@@ -523,6 +529,10 @@ class FluxdoEditor extends StatefulWidget {
   /// 上下键/回车/Esc —— 否则方向键被编辑器拿去移光标,菜单无法导航。
   final bool Function(KeyEvent event)? keyEventInterceptor;
 
+  /// 移动端软键盘 IME 回车拦截器（返回 true 表示宿主已接管本次回车，
+  /// 用于触发块完成规则或确认当前激活的提及/表情/斜杠浮层）。
+  final bool Function()? onImeNewline;
+
   @override
   State<FluxdoEditor> createState() => _FluxdoEditorState();
 }
@@ -583,6 +593,8 @@ class _FluxdoEditorState extends State<FluxdoEditor>
     _ime.onFloatingCursor = _onFloatingCursor;
     // macOS selector 快捷键(自管 IME 激活时 Cmd+A/C/V/X 走 selector)
     _ime.onSelector = _onImeSelector;
+    // 移动端软键盘回车前先交给宿主（块完成规则 / 浮层确认）
+    _ime.onBeforeNewline = () => widget.onImeNewline?.call() ?? false;
     widget.virtualPointer?._state = this;
     widget.contentActions?._state = this;
     _islandFactory = widget.nodeFactory ?? NodeFactory();
@@ -596,6 +608,11 @@ class _FluxdoEditorState extends State<FluxdoEditor>
   @override
   void didUpdateWidget(covariant FluxdoEditor oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.suppressSelectionHandles != widget.suppressSelectionHandles) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _syncHandlesAndContextBar();
+      });
+    }
     if (oldWidget.caretViewportInsets != widget.caretViewportInsets) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _afterFrame();
@@ -613,6 +630,7 @@ class _FluxdoEditorState extends State<FluxdoEditor>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _ime.updateViewId(View.of(context).viewId);
+    _ime.updateKeyboardAppearance(Theme.of(context).brightness);
     _bindScrollPosition();
     // Keyboard/window changes only reveal a caret we were already following.
     // Recompute geometry after layout; the tracker preserves reading elsewhere.
@@ -890,7 +908,9 @@ class _FluxdoEditorState extends State<FluxdoEditor>
 
   /// 帧后统一收敛手柄/动作条显隐(唯一真源:state.selection + 触摸来源)。
   void _syncHandlesAndContextBar() {
-    if (_explicitObjectTarget != null || _gridImageSel != null) {
+    if (widget.suppressSelectionHandles ||
+        _explicitObjectTarget != null ||
+        _gridImageSel != null) {
       _handles?.hide();
       _collapsedHandle?.hide();
       _contextBar?.hide();
@@ -947,18 +967,29 @@ class _FluxdoEditorState extends State<FluxdoEditor>
         CollapsedHandleController.platformHasHandle(context)) {
       final caretGlobal =
           rootBox.localToGlobal(caretLocal.topLeft) & caretLocal.size;
-      (_collapsedHandle ??= CollapsedHandleController(
-        context: context,
-        tapRegionGroupId: EditableText,
-        onDragStart: () {
-          _handleDragging = true; // IME 三门复用(拖动高频变化 end 时统一喂)
-          _wantCollapsedBar = false;
-          _contextBar?.hide();
-          widget.state.sealHistory();
-        },
-        onDragMove: _onCollapsedHandleDragMoved,
-        onDragEnd: _onHandleDragFinished,
-      )).show(caretGlobal);
+      final viewportHeight = MediaQuery.sizeOf(context).height;
+      final visibleTop = widget.caretViewportInsets.top;
+      final visibleBottom = viewportHeight - widget.caretViewportInsets.bottom;
+      final caretVisible =
+          _handleDragging ||
+          (caretGlobal.bottom >= visibleTop &&
+              caretGlobal.bottom <= visibleBottom);
+      if (caretVisible) {
+        (_collapsedHandle ??= CollapsedHandleController(
+          context: context,
+          tapRegionGroupId: EditableText,
+          onDragStart: () {
+            _handleDragging = true; // IME 三门复用(拖动高频变化 end 时统一喂)
+            _wantCollapsedBar = false;
+            _contextBar?.hide();
+            widget.state.sealHistory();
+          },
+          onDragMove: _onCollapsedHandleDragMoved,
+          onDragEnd: _onHandleDragFinished,
+        )).show(caretGlobal);
+      } else {
+        _collapsedHandle?.hide();
+      }
     } else {
       _collapsedHandle?.hide();
     }
@@ -4173,6 +4204,7 @@ class _FluxdoEditorState extends State<FluxdoEditor>
         ),
       );
     }
+    final gestureSettings = MediaQuery.maybeGestureSettingsOf(context);
     final content = Focus(
       focusNode: _focusNode,
       autofocus: widget.autofocus,
@@ -4194,7 +4226,9 @@ class _FluxdoEditorState extends State<FluxdoEditor>
             TapGestureRecognizer:
                 GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
                   () => TapGestureRecognizer(debugOwner: this),
-                  (r) => r..onSecondaryTapUp = _onSecondaryTapUp,
+                  (r) => r
+                    ..gestureSettings = gestureSettings
+                    ..onSecondaryTapUp = _onSecondaryTapUp,
                 ),
             RegionTapAndPanGestureRecognizer:
                 GestureRecognizerFactoryWithHandlers<
@@ -4211,6 +4245,7 @@ class _FluxdoEditorState extends State<FluxdoEditor>
                         !_hitsIslandRegion(point),
                   ),
                   (r) => r
+                    ..gestureSettings = gestureSettings
                     ..dragStartBehavior = DragStartBehavior.down
                     ..eagerVictoryOnDrag =
                         defaultTargetPlatform != TargetPlatform.iOS
@@ -4242,6 +4277,7 @@ class _FluxdoEditorState extends State<FluxdoEditor>
                         !_hitsIslandRegion(point),
                   ),
                   (r) => r
+                    ..gestureSettings = gestureSettings
                     ..dragStartBehavior = DragStartBehavior.down
                     ..eagerVictoryOnDrag =
                         defaultTargetPlatform != TargetPlatform.iOS
@@ -4267,6 +4303,7 @@ class _FluxdoEditorState extends State<FluxdoEditor>
                     },
                   ),
                   (r) => r
+                    ..gestureSettings = gestureSettings
                     ..onLongPressStart = _onLongPressStart
                     ..onLongPressMoveUpdate = _onLongPressMoveUpdate
                     ..onLongPressEnd = _onLongPressEnd

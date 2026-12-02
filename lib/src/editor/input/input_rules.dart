@@ -152,33 +152,31 @@ InputRuleOutcome _tryBlockRules(
   for (var i = lineStart; i < caret; i++) {
     if (block.content.isAtomAt(i)) return InputRuleOutcome.none;
   }
-  final atBlockStart = lineStart == 0;
   final markerLength = caret - lineStart;
 
-  // hr:任何块类型都可触发(空段打 --- )。**只认真正的块首**:hr 是
-  // 「整块换岛」语义(视图层删块插岛),软行触发会把整段前文一起吞掉
-  // —— 取舍:软行场景极少见(想插分隔线先回车分段即可),不值得为它
-  // 把 hrRequest 改成「切块+局部替换」的复杂协议。callout 同理。
+  // hr:任何段落块在块首或软行行首均可触发(`--- ` / `*** ` / `___ `)。
+  // 软行触发时由 applyBlockInputRule 先拆块，只替换当前新块，不吞掉前文。
   final hr = _hrRe.firstMatch(before);
-  if (hr != null && block.isParagraph && atBlockStart) {
+  if (hr != null && block.isParagraph) {
     state.sealHistory();
     state.applyBlockInputRule(
       block.id,
       markerLength: markerLength,
+      lineStart: lineStart,
       transform: (b) => b, // 类型不变,仅清标记;岛由视图层插
     );
     return InputRuleOutcome.hrRequest;
   }
 
-  // callout:任何段落块都可触发(空段打 "[!note] " 或引用层里打
-  // "> [!note] ")。同 hr,只认块首(整块经 cook 换岛语义)。
+  // callout:任何段落块在块首或软行行首均可触发("[!note] " 或引用层里打 "> [!note] ")。
   final callout = _calloutRe.firstMatch(before);
-  if (callout != null && block.isParagraph && atBlockStart) {
+  if (callout != null && block.isParagraph) {
     state.pendingCalloutType = callout.group(1)!.toLowerCase();
     state.sealHistory();
     state.applyBlockInputRule(
       block.id,
       markerLength: markerLength,
+      lineStart: lineStart,
       transform: (b) => b, // 类型不变,仅清标记;岛由视图层经 cook 插
     );
     return InputRuleOutcome.calloutRequest;

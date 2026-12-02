@@ -1,3 +1,5 @@
+import 'dart:ui' show GestureSettings;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
@@ -297,6 +299,10 @@ void main() {
 
       for (final richText in [false, true]) {
         parity('触屏双击选词、三击选段并可引用（RichText=$richText）', (tester) async {
+          tester.view.gestureSettings = GestureSettings(
+            physicalTouchSlop: 8 * tester.view.devicePixelRatio,
+          );
+          addTearDown(tester.view.resetGestureSettings);
           InlineSpanText.debugForceRichText = richText;
           const paragraph = '选中「词」以后继续阅读';
           const nextParagraph = '下一段';
@@ -356,6 +362,12 @@ void main() {
             await tester.pump(const Duration(milliseconds: 60));
           }
 
+          final scroll = await tester.startGesture(point);
+          await scroll.moveBy(const Offset(7, -7));
+          await tester.pump(kLongPressTimeout);
+          expect(selected(), isNull, reason: '斜移超过设备点击容差时不触发长按选词');
+          await scroll.cancel();
+          await tester.pump(kDoubleTapTimeout);
           await tap();
           expect(selected(), isNull);
           await tap();
@@ -381,10 +393,19 @@ void main() {
                 w.behavior == HitTestBehavior.translucent,
           );
           expect(handles, findsNWidgets(2));
+          final page = Scrollable.of(
+            tester.element(block),
+            axis: Axis.horizontal,
+          );
           final drag = await tester.startGesture(
             tester.getCenter(handles.last),
           );
           await tester.pump(kPressTimeout);
+          await drag.moveBy(const Offset(-5, 0));
+          await drag.moveBy(const Offset(-6, 0));
+          await drag.moveBy(const Offset(-20, 0));
+          await tester.pump();
+          expect(page.position.pixels, 0);
           await drag.moveBy(const Offset(0, 22));
           await tester.pump();
           await drag.moveBy(const Offset(0, 22));

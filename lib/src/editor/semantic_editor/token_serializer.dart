@@ -85,7 +85,10 @@ class _SemanticSerializerState {
 
   String esc(String str, [bool start = false]) {
     final original = str;
-    str = str.replaceAllMapped(RegExp(r'[`*\\~\[\]_]'), (m) {
+    // 不转义普通正文中的 `]`：行内所有括号语法均由未转义 `[` 开启，
+    // 转义 `]` 会与行首 `\[` 组成 `\[...\]`，在开启 discourse-math 时被劫持为块级公式。
+    // 图片 alt 内部有真实的开括号 `[`，在 image 分支单独转义 `]`。
+    str = str.replaceAllMapped(RegExp(r'[`*\\~\[_]'), (m) {
       if (m[0] == '_' &&
           m.start > 0 &&
           m.end < original.length &&
@@ -347,7 +350,8 @@ class _SemanticSerializerState {
         final title = a['title'] == null
             ? ''
             : ' "${_destination(a['title'] as String)}"';
-        write('![${esc(label)}](${_destination(src)}$title)');
+        final escapedLabel = esc(label).replaceAll(']', r'\]');
+        write('![$escapedLabel](${_destination(src)}$title)');
       case 'emoji':
         write(':${a['name']}:');
       case 'mention':

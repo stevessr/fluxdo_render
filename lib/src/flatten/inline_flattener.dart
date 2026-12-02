@@ -624,7 +624,14 @@ class InlineFlattener {
     // 登记的活 context;未挂载时 no-op。交互产物不跨挂载共享。
     final recognizer = ctx == null
         ? null
-        : (TapGestureRecognizer()
+        : (TapGestureRecognizer(allowedButtonsFilter: (buttons) {
+            if (buttons == kPrimaryButton) return true;
+            final live = mount.context;
+            if (isAttachment || live == null) return false;
+            final scope = AlternateLinkScope.read(live);
+            return buttons == kTertiaryButton && scope != null ||
+                buttons == kSecondaryButton && scope?.onMenu != null;
+          })
           ..onTap = () {
             final live = mount.context;
             if (live == null) return;
@@ -634,7 +641,23 @@ class InlineFlattener {
               handler(live, href);
             }
           });
-    if (recognizer != null) p.recognizers.add(recognizer);
+    if (recognizer != null) {
+      if (!isAttachment) {
+        recognizer.onTertiaryTapUp = (_) {
+          final live = mount.context;
+          if (live != null) AlternateLinkScope.read(live)?.onOpen(live, href);
+        };
+        recognizer.onSecondaryTapUp = (details) {
+          final live = mount.context;
+          if (live != null) {
+            AlternateLinkScope.read(live)?.onMenu?.call(
+              live, href, details.globalPosition,
+            );
+          }
+        };
+      }
+      p.recognizers.add(recognizer);
+    }
 
     // 样式对齐 legacy(DiscourseHtmlContentWidget customStylesBuilder):
     //   `{color: theme.colorScheme.primary, text-decoration: none}`

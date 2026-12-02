@@ -17,6 +17,26 @@ import 'package:flutter/widgets.dart';
 
 typedef LinkActionHandler = void Function(BuildContext context, String href);
 
+/// 宿主可为正文普通链接提供中键操作和右键菜单。附件由专用下载入口处理。
+class AlternateLinkScope extends InheritedWidget {
+  const AlternateLinkScope({
+    super.key,
+    required this.onOpen,
+    this.onMenu,
+    required super.child,
+  });
+
+  final LinkActionHandler onOpen;
+  final void Function(BuildContext, String, Offset)? onMenu;
+
+  static AlternateLinkScope? read(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<AlternateLinkScope>();
+
+  @override
+  bool updateShouldNotify(AlternateLinkScope oldWidget) =>
+      oldWidget.onOpen != onOpen || oldWidget.onMenu != onMenu;
+}
+
 /// 默认 link handler — 仅打印 debug 信息,不执行 URL 路由。
 ///
 /// 主项目调用方必须自行注入实际处理 callback;留这个 default 是

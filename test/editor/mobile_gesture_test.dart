@@ -2,6 +2,8 @@
 /// 双击选词、长按图原子=整选、长按岛=不误选邻段。
 library;
 
+import 'dart:ui' show GestureSettings;
+
 import 'package:flutter/gestures.dart' show PointerDeviceKind, kLongPressTimeout;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
@@ -39,6 +41,10 @@ Future<(ScrollController, EditorState)> pumpMobile(
 void main() {
   testWidgets('触摸竖滑 = 页面滚动,选区不变(pan 不进竞技场)',
       (tester) async {
+    tester.view.gestureSettings = GestureSettings(
+      physicalTouchSlop: 8 * tester.view.devicePixelRatio,
+    );
+    addTearDown(tester.view.resetGestureSettings);
     final (scroll, state) = await pumpMobile(tester);
     final before = state.selection;
 
@@ -46,6 +52,9 @@ void main() {
       tester.getCenter(find.byType(FluxdoEditor)),
       kind: PointerDeviceKind.touch,
     );
+    await g.moveBy(const Offset(7, -7));
+    await tester.pump(kLongPressTimeout);
+    expect(state.selection, before);
     for (var i = 0; i < 8; i++) {
       await g.moveBy(const Offset(0, -30));
       await tester.pump(const Duration(milliseconds: 16));
