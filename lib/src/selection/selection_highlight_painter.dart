@@ -44,10 +44,7 @@ class SelectionHighlight extends StatelessWidget {
     // 内容仍透出可见(对齐系统选区思路)。
     return CustomPaint(
       foregroundPainter: _HighlightPainter(
-        repaint: controller,
-        registry: controller.registry,
-        selectionOf: () => controller.selection,
-        outlineOf: () => controller.outlineSelection,
+        controller: controller,
         blockHandleGetter: blockHandleGetter,
         color: color,
       ),
@@ -58,26 +55,24 @@ class SelectionHighlight extends StatelessWidget {
 
 class _HighlightPainter extends CustomPainter {
   _HighlightPainter({
-    required Listenable repaint,
-    required this.registry,
-    required this.selectionOf,
-    required this.outlineOf,
+    required this.controller,
     required this.blockHandleGetter,
     required this.color,
-  }) : super(repaint: repaint);
+  }) : _capturedHandle = blockHandleGetter(),
+       super(repaint: controller.highlightRepaintListenable);
 
-  final SelectionRegistry registry;
-  final DocumentSelectionGetter selectionOf;
-  final bool Function() outlineOf;
+  final SelectionController controller;
   final SelectableBlockHandle? Function() blockHandleGetter;
+  final SelectableBlockHandle? _capturedHandle;
   final Color color;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final selection = selectionOf();
+    final selection = controller.selection;
     if (selection == null || selection.isCollapsed) return;
     final handle = blockHandleGetter();
     if (handle == null) return;
+    final registry = controller.registry;
     // 防御:仅当本 handle 是注册表当前为该 id 注册的那个时才画。万一出现同 id
     // 双块(如分块重建/回收的瞬态),只有 _live 里的那个画高亮(与命中测试用的
     // 同一个)→ 杜绝「另一段也亮」的重影。
@@ -85,15 +80,8 @@ class _HighlightPainter extends CustomPainter {
     final geometry = handle.geometry;
     if (geometry == null) return;
 
-    // 找本块在选区里的渲染偏移区间。
-    final ranges = expandSelection(registry, selection);
-    BlockRange? mine;
-    for (final r in ranges) {
-      if (r.id == handle.id) {
-        mine = r;
-        break;
-      }
-    }
+    // O(1) 查本块在选区里的渲染偏移区间，不触发全表排序或跨块展开。
+    final mine = blockRangeInSelection(registry, selection, handle.id);
     if (mine == null || mine.isEmpty) return;
 
     // BoxHeightStyle.max:每个 box 取**整行固有最大高度**(含该行最高字形/emoji),
@@ -102,7 +90,7 @@ class _HighlightPainter extends CustomPainter {
     // box 时整条会逐步变高;max 让行高恒定,扩选不跳变。
     // 跨行不误并:max 让相邻行 box 紧贴(非重叠),mergeSelectionBoxesByLine 的
     // 「重叠过半」阈值挡住(实测窄宽 5 行 → 仍 5 个独立矩形,不合并)。
-    final outline = outlineOf();
+    final outline = controller.outlineSelection;
     final rects = selectionHighlightRects(geometry, mine, tight: outline);
     if (rects.isEmpty) return;
 
@@ -128,9 +116,10 @@ class _HighlightPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_HighlightPainter old) =>
-      old.color != color ||
-      old.selectionOf != selectionOf ||
-      old.registry != registry;
+      !identical(old.controller, controller) ||
+      old.blockHandleGetter != blockHandleGetter ||
+      !identical(old._capturedHandle, _capturedHandle) ||
+      old.color != color;
 }
 
 typedef DocumentSelectionGetter = DocumentSelection? Function();

@@ -32,6 +32,38 @@ import 'input_rules.dart';
 /// 反复强制重喂 → 光标错乱、选区被打断。
 const String _padChar = ' ';
 
+class _CrossWindowSlice {
+  const _CrossWindowSlice({
+    required this.blockId,
+    required this.blockIndex,
+    required this.docStart,
+    required this.docEnd,
+    required this.winStart,
+    required this.winEnd,
+    required this.isIsland,
+  });
+
+  final String blockId;
+  final int blockIndex;
+  final int docStart;
+  final int docEnd;
+  final int winStart;
+  final int winEnd;
+  final bool isIsland;
+}
+
+class _CrossComposingSlice {
+  const _CrossComposingSlice({
+    required this.blockId,
+    required this.prefixLen,
+    required this.suffixLen,
+  });
+
+  final String blockId;
+  final int prefixLen;
+  final int suffixLen;
+}
+
 class EditorImeClient with TextInputClient {
   EditorImeClient({required this.state});
 
@@ -50,6 +82,12 @@ class EditorImeClient with TextInputClient {
 
   int? _viewId;
   Brightness _keyboardAppearance = Brightness.light;
+
+  @visibleForTesting
+  int? get debugViewId => _viewId;
+
+  @visibleForTesting
+  Brightness get debugKeyboardAppearance => _keyboardAppearance;
 
   /// Text input must be attached to the Flutter view that owns the editor.
   /// Windows rejects `TextInput.setClient` when this is null.
@@ -96,9 +134,18 @@ class EditorImeClient with TextInputClient {
 
   TextInputConnection? _connection;
 
+  /// 最近一次有效几何缓存：供首次 TextInput.attach 后立即同步，避免首字候选窗偏移。
+  Size? _lastGeometrySize;
+  Matrix4? _lastGeometryTransform;
+  Rect? _lastCaretRect;
+  Rect? _lastComposingRect;
+  bool _syncing = false;
+
   /// 当前 attach 的段落 id(IME 窗口)。
   String? _attachedBlockId;
   bool _crossSelectionWindow = false;
+  List<_CrossWindowSlice>? _crossWindowSlices;
+  _CrossComposingSlice? _composingSlice;
 
   /// 上次喂给平台的值(**pad 后**坐标;diff 基准)。
   TextEditingValue _lastSent = TextEditingValue.empty;
@@ -138,6 +185,13 @@ class EditorImeClient with TextInputClient {
   void debugAttachToBlock(String blockId, TextEditingValue lastSent) {
     _attachedBlockId = blockId;
     _lastSent = lastSent;
+    _recentSent
+      ..clear()
+      ..add((
+        lastSent.text,
+        lastSent.selection.baseOffset,
+        lastSent.selection.extentOffset,
+      ));
   }
 
   /// 测试读取:当前 diff 基准(pad 后坐标)。
@@ -158,6 +212,37 @@ class EditorImeClient with TextInputClient {
   /// [force] = 无条件 setEditingState:异常纠偏路径用(平台侧状态可能已
   /// 偏离我们发出的 _lastSent,`value != _lastSent` 判不出来)。
   void syncFromState({bool show = true, bool force = false}) {
+    if (_syncing) return;
+    _syncing = true;
+    try {
+      _syncFromStateImpl(show: show, force: force);
+    } finally {
+      _syncing = false;
+    }
+  }
+
+  void _syncFromStateImpl({bool show = true, bool force = false}) {
+    // Android 护栏：外部非平台编辑触发选区变更时，主动清掉残留 composing 态。
+    if (defaultTargetPlatform == TargetPlatform.android &&
+        !_applyingPlatformUpdate &&
+        state.hasComposing) {
+      final currentSel = state.selection;
+      final prevUnformatted = _unformat(_lastSent);
+      final externalSelectionChanged =
+          currentSel == null ||
+          !currentSel.isSingleBlock ||
+          state.textBlockById(currentSel.extent.blockId) == null ||
+          (_attachedBlockId != null &&
+              _attachedBlockId != currentSel.extent.blockId) ||
+          (prevUnformatted != null &&
+              (prevUnformatted.selection.baseOffset != currentSel.base.offset ||
+                  prevUnformatted.selection.extentOffset !=
+                      currentSel.extent.offset));
+      if (externalSelectionChanged) {
+        state.updateComposing(TextRange.empty);
+      }
+    }
+
     final sel = state.selection;
     if (sel == null) {
       _suspendTextTarget();
@@ -165,21 +250,38 @@ class EditorImeClient with TextInputClient {
     }
     late final String targetBlockId;
     late final TextEditingValue value;
+    List<_CrossWindowSlice>? nextSlices;
     _crossSelectionWindow = !sel.isSingleBlock;
     if (_crossSelectionWindow) {
       final range = state.normalizedSelection()!;
       final from = state.indexOfBlock(range.$1.blockId);
       final to = state.indexOfBlock(range.$2.blockId);
       final pieces = <String>[];
+      nextSlices = <_CrossWindowSlice>[];
+      var cursor = 0;
       for (var i = from; i <= to; i++) {
         final block = state.blocks[i];
-        final text = block is TextBlock ? block.content.text : '\uFFFC';
-        pieces.add(
-          text.substring(
-            i == from ? range.$1.offset : 0,
-            i == to ? range.$2.offset : text.length,
+        final isIsland = block is IslandBlock;
+        final text = block is TextBlock
+            ? state.displayBlockFor(block).content.text
+            : '\uFFFC';
+        final docStart = i == from ? range.$1.offset : 0;
+        final docEnd = i == to ? range.$2.offset : text.length;
+        final piece = text.substring(docStart, docEnd);
+        nextSlices.add(
+          _CrossWindowSlice(
+            blockId: block.id,
+            blockIndex: i,
+            docStart: docStart,
+            docEnd: docEnd,
+            winStart: cursor,
+            winEnd: cursor + piece.length,
+            isIsland: isIsland,
           ),
         );
+        pieces.add(piece);
+        cursor += piece.length;
+        if (i < to) cursor += 1;
       }
       final text = pieces.join('\n');
       targetBlockId =
@@ -197,11 +299,12 @@ class EditorImeClient with TextInputClient {
         ),
       );
     } else {
-      final block = state.textBlockById(sel.extent.blockId);
-      if (block == null) {
+      final rawBlock = state.textBlockById(sel.extent.blockId);
+      if (rawBlock == null) {
         _suspendTextTarget();
         return;
       }
+      final block = state.displayBlockFor(rawBlock);
       targetBlockId = block.id;
       value = _format(
         TextEditingValue(
@@ -216,6 +319,8 @@ class EditorImeClient with TextInputClient {
     }
 
     if (_connection == null || !_connection!.attached) {
+      _composingSlice = null;
+      _crossWindowSlices = nextSlices;
       _connection = TextInput.attach(
         this,
         TextInputConfiguration(
@@ -234,14 +339,30 @@ class EditorImeClient with TextInputClient {
       _connection!.setEditingState(value);
       _lastSent = value;
       _rememberSent(value);
+      _pushCachedGeometryIfAvailable();
       if (show) _connection!.show();
       return;
     }
 
     // 已连接:段落切换 or 文档/选区外部变化 → 重新喂值。
     final blockChanged = _attachedBlockId != targetBlockId;
-    if (force || blockChanged || value != _lastSent) {
+    // Windows 护栏：组合态期间非强制、未切段且平台仍持有同段组合态时，
+    // 禁止回推 setEditingState，防止打断中文/韩文输入法组词。
+    final platformHoldingComposing =
+        _lastSent.composing.isValid && !_lastSent.composing.isCollapsed;
+    final suppressWindowsComposingPush =
+        defaultTargetPlatform == TargetPlatform.windows &&
+        state.hasComposing &&
+        !force &&
+        !blockChanged &&
+        !_crossSelectionWindow &&
+        platformHoldingComposing;
+    if (!suppressWindowsComposingPush &&
+        (force || blockChanged || value != _lastSent)) {
+      _composingSlice = null;
+      _crossWindowSlices = nextSlices;
       _attachedBlockId = targetBlockId;
+      if (blockChanged) _lastComposingRect = null;
       _log(
         'send text="${value.text}" sel=${value.selection.baseOffset}'
         '..${value.selection.extentOffset} comp=${value.composing}'
@@ -250,31 +371,64 @@ class EditorImeClient with TextInputClient {
       _connection!.setEditingState(value);
       _lastSent = value;
       _rememberSent(value);
+    } else {
+      _crossWindowSlices = nextSlices;
     }
     if (show) _connection!.show();
   }
 
-  void detach() {
+  void _pushCachedGeometryIfAvailable() {
+    final c = _connection;
+    final size = _lastGeometrySize;
+    final transform = _lastGeometryTransform;
+    final caret = _lastCaretRect;
+    if (c == null ||
+        !c.attached ||
+        size == null ||
+        transform == null ||
+        caret == null) {
+      return;
+    }
+    final composing = state.hasComposing ? _lastComposingRect : null;
+    c
+      ..setEditableSizeAndTransform(size, transform)
+      ..setCaretRect(caret)
+      ..setComposingRect(composing ?? caret);
+  }
+
+  void detach({bool clearComposing = true}) {
     _crossSelectionWindow = false;
+    _crossWindowSlices = null;
+    _composingSlice = null;
+    _lastComposingRect = null;
     _connection?.close();
     _connection = null;
     _attachedBlockId = null;
     _lastSent = TextEditingValue.empty;
     _recentSent.clear();
+    if (clearComposing && state.hasComposing) {
+      state.updateComposing(TextRange.empty);
+    }
   }
 
   /// 喂平台光标/composing 几何(IME 候选窗定位)。
+  /// 无 composing 或未传 [composingRect] 时回退为 [caretRect]。
   void updateEditableGeometry({
     required Size size,
     required Matrix4 transform,
     required Rect caretRect,
+    Rect? composingRect,
   }) {
+    _lastGeometrySize = size;
+    _lastGeometryTransform = transform.clone();
+    _lastCaretRect = caretRect;
+    _lastComposingRect = composingRect;
     final c = _connection;
     if (c == null || !c.attached) return;
     c
       ..setEditableSizeAndTransform(size, transform)
       ..setCaretRect(caretRect)
-      ..setComposingRect(caretRect);
+      ..setComposingRect(composingRect ?? caretRect);
   }
 
   // -----------------------------------------------------------------
@@ -298,15 +452,17 @@ class EditorImeClient with TextInputClient {
 
   /// CJK 上屏后补判 input rules(typedChar 取光标前一字符)。
   void _tryRulesAfterCommit(String blockId) {
-    final blk = state.textBlockById(blockId);
+    final raw = state.textBlockById(blockId);
+    final blk = raw == null ? null : state.displayBlockFor(raw);
     final caret = state.selection?.extent.offset ?? 0;
     if (blk == null || caret <= 0 || caret > blk.content.length) return;
-    _applyInputRules(blockId, blk.content.text[caret - 1]);
+    _runInputRulesSafely(blockId, typedChar: blk.content.text[caret - 1]);
   }
 
-  void _applyInputRules(String blockId, String typedChar) {
+  /// 触发 input rules 并转发块级回调（IR 活跃块源偏移已由 `tryApplyInputRules` 统一折算）。
+  void _runInputRulesSafely(String blockId, {required String typedChar}) {
     final outcome = tryApplyInputRules(state, blockId, typedChar: typedChar);
-    // 软行块规则可能拆出新块，插入请求跟随规则执行后的光标。
+    // 软行规则可能拆出新块，插入请求跟随规则执行后的光标。
     final targetBlockId = state.selection?.extent.blockId ?? blockId;
     if (outcome == InputRuleOutcome.hrRequest) {
       onHorizontalRuleRequest?.call(targetBlockId);
@@ -366,6 +522,8 @@ class EditorImeClient with TextInputClient {
   /// remove its document target so late input cannot edit the previous block.
   void _suspendTextTarget() {
     _crossSelectionWindow = false;
+    _crossWindowSlices = null;
+    _composingSlice = null;
     if (_attachedBlockId == null) return;
     _attachedBlockId = null;
     _recentSent.clear();
@@ -373,6 +531,161 @@ class EditorImeClient with TextInputClient {
       const TextEditingValue(selection: TextSelection.collapsed(offset: 0)),
     );
     if (_connection?.attached ?? false) _connection!.setEditingState(_lastSent);
+  }
+
+  static TextRange _normalizeComposing(TextRange composing) {
+    // macOS 中文 IME quirk(appflowy non_delta_input_service.dart L274):
+    // composing collapsed 时视为无 composing,否则退格删净预编辑后
+    // IME 不再继续上报删除。
+    if (defaultTargetPlatform == TargetPlatform.macOS &&
+        composing.isValid &&
+        composing.isCollapsed) {
+      return TextRange.empty;
+    }
+    return composing;
+  }
+
+  static int _normalizeCaretForPlatform(
+    TextSelection selection,
+    TextRange composing,
+  ) {
+    final caret = selection.extentOffset;
+    // Windows 组合态期间输入法常将折叠光标误报在 composing.start，
+    // 归一到 composing.end 以避免光标与候选窗跳回组首。
+    if (defaultTargetPlatform == TargetPlatform.windows &&
+        composing.isValid &&
+        !composing.isCollapsed &&
+        selection.isValid &&
+        selection.isCollapsed &&
+        caret == composing.start) {
+      return composing.end;
+    }
+    return caret;
+  }
+
+  static TextRange _shiftRange(TextRange range, int delta, int maxLength) {
+    if (!range.isValid) return range;
+    final start = (range.start + delta).clamp(0, maxLength);
+    final end = (range.end + delta).clamp(0, maxLength);
+    return start < end ? TextRange(start: start, end: end) : TextRange.empty;
+  }
+
+  /// 从 [text] 的 `[regionStart, regionStart + regionLen)` 区间内剥除满足
+  /// [drop] 的码元，并同步修正 [caret] 与 [composing]（区间坍缩时归为空）。
+  static ({String text, String region, int caret, TextRange composing})
+  _stripCharsInRegion({
+    required String text,
+    required int regionStart,
+    required int regionLen,
+    required int caret,
+    required TextRange composing,
+    required bool Function(int codeUnit) drop,
+  }) {
+    final regionEnd = regionStart + regionLen;
+    final buf = StringBuffer();
+    var removedBeforeCaret = 0;
+    var removedBeforeCompStart = 0;
+    var removedBeforeCompEnd = 0;
+    var removedTotal = 0;
+    for (var i = regionStart; i < regionEnd; i++) {
+      final unit = text.codeUnitAt(i);
+      if (drop(unit)) {
+        removedTotal++;
+        if (i < caret) removedBeforeCaret++;
+        if (composing.isValid) {
+          if (i < composing.start) removedBeforeCompStart++;
+          if (i < composing.end) removedBeforeCompEnd++;
+        }
+      } else {
+        buf.writeCharCode(unit);
+      }
+    }
+    final cleanRegion = buf.toString();
+    if (removedTotal == 0) {
+      return (
+        text: text,
+        region: cleanRegion,
+        caret: caret,
+        composing: composing,
+      );
+    }
+    final nextText =
+        text.substring(0, regionStart) +
+        cleanRegion +
+        text.substring(regionEnd);
+    final nextCaret = (caret - removedBeforeCaret).clamp(0, nextText.length);
+    final TextRange nextComposing;
+    if (!composing.isValid) {
+      nextComposing = composing;
+    } else {
+      final nextStart = (composing.start - removedBeforeCompStart).clamp(
+        0,
+        nextText.length,
+      );
+      final nextEnd = (composing.end - removedBeforeCompEnd).clamp(
+        0,
+        nextText.length,
+      );
+      nextComposing = nextStart < nextEnd
+          ? TextRange(start: nextStart, end: nextEnd)
+          : TextRange.empty;
+    }
+    return (
+      text: nextText,
+      region: cleanRegion,
+      caret: nextCaret,
+      composing: nextComposing,
+    );
+  }
+
+  /// 将跨段选区窗口内的偏移量映射回真实文档坐标；若命中孤岛则贴靠邻近文本块。
+  EditorPosition? _mapCrossWindowOffset(int winOffset) {
+    final slices = _crossWindowSlices;
+    if (slices == null || slices.isEmpty) {
+      return state.selection?.extent;
+    }
+    _CrossWindowSlice target = slices.last;
+    for (final slice in slices) {
+      if (winOffset <= slice.winEnd) {
+        target = slice;
+        break;
+      }
+    }
+    if (!target.isIsland) {
+      final raw = state.textBlockById(target.blockId);
+      if (raw != null) {
+        final block = state.displayBlockFor(raw);
+        final localOffset = (target.docStart + (winOffset - target.winStart))
+            .clamp(0, block.content.length);
+        return EditorPosition(blockId: block.id, offset: localOffset);
+      }
+    }
+    // 命中孤岛：按折叠侧贴靠邻近 TextBlock，绝不破坏孤岛。
+    final preferBefore = winOffset <= target.winStart;
+    final idx = target.blockIndex.clamp(0, state.blocks.length - 1);
+    EditorPosition? findBefore() {
+      for (var i = idx - 1; i >= 0; i--) {
+        final b = state.blocks[i];
+        if (b is TextBlock) {
+          return EditorPosition(blockId: b.id, offset: b.content.length);
+        }
+      }
+      return null;
+    }
+
+    EditorPosition? findAfter() {
+      for (var i = idx + 1; i < state.blocks.length; i++) {
+        final b = state.blocks[i];
+        if (b is TextBlock) {
+          return EditorPosition(blockId: b.id, offset: 0);
+        }
+      }
+      return null;
+    }
+
+    return preferBefore
+        ? (findBefore() ?? findAfter())
+        : (findAfter() ?? findBefore());
   }
 
   void _updateEditingValueImpl(TextEditingValue rawValue) {
@@ -406,6 +719,9 @@ class EditorImeClient with TextInputClient {
 
     final value = _unformat(rawValue);
     if (value == null) {
+      final activeSlice = _composingSlice;
+      _composingSlice = null;
+      _crossWindowSlices = null;
       // 文本不以 pad 开头,三分:
       // 1. 「恰好等于上次值去掉 pad」= 真·段首退格(IME 只删了 pad)→ 合并;
       // 2. 空串且上次窗口有内容 = 移动端 IME 整窗清空 → 按清空落地;
@@ -437,8 +753,24 @@ class EditorImeClient with TextInputClient {
           // IME 侧全选已升格为(可能跨段的)编辑器选区 → 删整个选区
           state.deleteSelection();
         } else {
-          final len = state.textBlockById(blockId)?.content.length ?? 0;
-          state.imeReplace(blockId, 0, len, '', caretOffset: 0);
+          final rawBlock = state.textBlockById(blockId);
+          final len = rawBlock == null
+              ? 0
+              : state.displayBlockFor(rawBlock).content.length;
+          if (activeSlice != null && activeSlice.blockId == blockId) {
+            final clearStart = activeSlice.prefixLen.clamp(0, len);
+            final clearEnd = (activeSlice.prefixLen + expectedRemainder.length)
+                .clamp(clearStart, len);
+            state.imeReplace(
+              blockId,
+              clearStart,
+              clearEnd,
+              '',
+              caretOffset: clearStart,
+            );
+          } else {
+            state.imeReplace(blockId, 0, len, '', caretOffset: 0);
+          }
         }
         state.sealHistory();
       }
@@ -446,157 +778,270 @@ class EditorImeClient with TextInputClient {
       return;
     }
 
+    final rawPrevBlock = state.textBlockById(blockId);
     final prev =
         _unformat(_lastSent) ??
         TextEditingValue(
-          text: state.textBlockById(blockId)?.content.text ?? '',
+          text: rawPrevBlock == null
+              ? ''
+              : state.displayBlockFor(rawPrevBlock).content.text,
         );
 
     if (state.selection?.isSingleBlock == false) {
       // Selection drags are not sent to the IME until they settle. Ignore late
       // callbacks from the previous paragraph during that interval.
       if (!_crossSelectionWindow || _isRecentEcho(rawValue)) return;
-      final edited =
-          value.text != prev.text ||
-          value.selection.isCollapsed ||
-          (value.composing.isValid && !value.composing.isCollapsed);
-      if (!edited) return;
+      final normalizedComposing = _normalizeComposing(value.composing);
+      final composingActive =
+          normalizedComposing.isValid && !normalizedComposing.isCollapsed;
+      final textChanged = value.text != prev.text;
+
+      // 文本未变且无 composing：平台将跨段选区折叠（空格游标/方向键/纠错确认等）
+      // 映射回原文档位置折叠选区，绝不删孤岛或抹平块结构。
+      if (!textChanged && !composingActive) {
+        if (value.selection.isValid && value.selection.isCollapsed) {
+          final mapped = _mapCrossWindowOffset(value.selection.extentOffset);
+          if (mapped != null) {
+            _crossSelectionWindow = false;
+            _crossWindowSlices = null;
+            _composingSlice = null;
+            state.updateSelection(EditorSelection.collapsed(mapped));
+            syncFromState(show: false, force: true);
+          }
+        }
+        return;
+      }
+
+      // 跨段选区软键盘回车（纯插入 \n / \r）：删选区后统一走换行/分段。
+      if (textChanged && !composingActive && value.text.isNotEmpty) {
+        final withoutBreaks = value.text.replaceAll(RegExp(r'[\r\n]'), '');
+        if (withoutBreaks.isEmpty) {
+          state.sealHistory();
+          if (onBeforeNewline?.call() != true) {
+            state.runAtomicEdit(() {
+              state.deleteSelection();
+              state.insertNewline();
+            });
+          }
+          _crossSelectionWindow = false;
+          _crossWindowSlices = null;
+          _composingSlice = null;
+          syncFromState(show: false, force: true);
+          return;
+        }
+      }
+
+      final atomCodeUnit = kAtomChar.codeUnitAt(0);
+      final stripped = _stripCharsInRegion(
+        text: value.text,
+        regionStart: 0,
+        regionLen: value.text.length,
+        caret: _normalizeCaretForPlatform(value.selection, normalizedComposing),
+        composing: normalizedComposing,
+        drop: (u) => u == 0x0A || u == 0x0D || u == atomCodeUnit,
+      );
+      final cleanText = stripped.text;
+      final cleanCaret = stripped.caret;
+      final cleanComposing = stripped.composing;
+      final cleanComposingActive =
+          cleanComposing.isValid && !cleanComposing.isCollapsed;
+
       if (state.replaceCrossBlockSelection(
-        value.text,
-        caretOffset: value.selection.extentOffset,
-        composing: value.composing,
+        cleanText,
+        caretOffset: cleanCaret,
+        composing: cleanComposing,
       )) {
+        _crossSelectionWindow = false;
+        _crossWindowSlices = null;
         _lastSent = rawValue;
         final target = state.selection?.extent.blockId;
+        final rawMerged = target == null ? null : state.textBlockById(target);
+        final mergedBlock =
+            rawMerged == null ? null : state.displayBlockFor(rawMerged);
+        if (cleanComposingActive &&
+            cleanText == value.text &&
+            target != null &&
+            mergedBlock != null) {
+          // 跨段组字期间保持切片映射，不中途强推 setEditingState 打断 IME 组字。
+          final clampedCaret = cleanCaret.clamp(0, cleanText.length);
+          final prefixLen = state.selection!.extent.offset - clampedCaret;
+          final suffixLen =
+              mergedBlock.content.length - prefixLen - cleanText.length;
+          if (prefixLen >= 0 &&
+              suffixLen >= 0 &&
+              prefixLen + cleanText.length <= mergedBlock.content.length &&
+              mergedBlock.content.text.substring(
+                    prefixLen,
+                    prefixLen + cleanText.length,
+                  ) ==
+                  cleanText) {
+            _attachedBlockId = target;
+            _composingSlice = _CrossComposingSlice(
+              blockId: target,
+              prefixLen: prefixLen,
+              suffixLen: suffixLen,
+            );
+            return;
+          }
+        }
+        _composingSlice = null;
         if (!state.hasComposing && target != null) _tryRulesAfterCommit(target);
         syncFromState(show: false, force: true);
       }
       return;
     }
 
+    // 校验跨段组字切片：若文档已被外部修改或焦点移出切片，立刻失效并重同步整段。
+    final slice = _composingSlice;
+    if (slice != null) {
+      final rawActive = state.textBlockById(blockId);
+      final activeBlock =
+          rawActive == null ? null : state.displayBlockFor(rawActive);
+      final expectedDocLen =
+          slice.prefixLen + prev.text.length + slice.suffixLen;
+      if (slice.blockId != blockId ||
+          activeBlock == null ||
+          activeBlock.content.length != expectedDocLen) {
+        _composingSlice = null;
+        syncFromState(show: false, force: true);
+        return;
+      }
+    }
+    final offsetBase = slice?.prefixLen ?? 0;
+
     // '\n' 的语义要按**来源**区分:
     // - **新插入**的 '\n' = 回车(部分 IME 的回车路径不走 performAction),
-    //   编辑器语义是分段,拦下来转 splitBlock;
+    //   编辑器语义是分段,拦下来转 insertNewline;
     // - **段内既有**的 '\n' = 本段软换行(cook 的 <br> 导入即是此形态,
     //   序列化写行尾双空格),是正当内容,必须原样留着。
-    //
-    // 早先这里无条件 `replaceAll('\n', '')`,把两者一起洗了 —— 真机症状:
-    // 网页端带换行的草稿在 fluxdo 打开后,只要打一个字,整段换行全没,
-    // 几行并成一行。
     //
     // 注意**不能**在这里剥 FFFC:窗口文本里的 FFFC 是既有原子的合法哨兵,
     // 整体剥除会被 diff 误判为"删除了原子"。幻造哨兵只可能出现在**新插入
     // 段**里 → 对 diff.inserted 单独 sanitize(见下)。
     var sanitizedText = value.text;
-    // caret 跟随剥换行修正:剥掉的 '\n' 都在插入段内,caret 之前每剥一个
-    // 就左移一位 —— 否则后续 diff 锚定与 imeReplace 落点全部右偏。
-    var caret = value.selection.extentOffset;
+    var composing = _normalizeComposing(value.composing);
+    var caret = _normalizeCaretForPlatform(value.selection, composing);
     final rawDiff = diffWithCaret(prev.text, sanitizedText, caret);
-    if (rawDiff != null && rawDiff.inserted.contains('\n')) {
-      final withoutBreaks = rawDiff.inserted.replaceAll('\n', '');
-      if (withoutBreaks.isEmpty && rawDiff.oldEnd == rawDiff.start) {
-        // 纯插入换行 = 回车 → 先让宿主尝试块完成/浮层确认，未接管再按策略换行
+    if (rawDiff != null &&
+        (rawDiff.inserted.contains('\n') || rawDiff.inserted.contains('\r'))) {
+      final withoutBreaks = rawDiff.inserted.replaceAll(RegExp(r'[\r\n]'), '');
+      final rawComposingActive = composing.isValid && !composing.isCollapsed;
+      if (!rawComposingActive && withoutBreaks.isEmpty) {
+        // 纯插入换行 = 回车（覆盖折叠光标与单段非折叠选区替换）
+        state.sealHistory();
         if (onBeforeNewline?.call() != true) {
-          state.insertNewline();
+          if (rawDiff.oldEnd > rawDiff.start) {
+            state.runAtomicEdit(() {
+              state.imeReplace(
+                blockId,
+                offsetBase + rawDiff.start,
+                offsetBase + rawDiff.oldEnd,
+                '',
+                caretOffset: offsetBase + rawDiff.start,
+              );
+              state.insertNewline();
+            });
+          } else {
+            state.insertNewline();
+          }
         }
+        _composingSlice = null;
         syncFromState(show: false, force: true);
         return;
       }
-      // 混合变更:只剥**插入段内**的换行,既有换行不动。
-      sanitizedText =
-          sanitizedText.substring(0, rawDiff.start) +
-          withoutBreaks +
-          sanitizedText.substring(rawDiff.start + rawDiff.inserted.length);
-      for (var i = 0; i < rawDiff.inserted.length; i++) {
-        if (rawDiff.inserted[i] == '\n' && rawDiff.start + i < caret) {
-          caret--;
-        }
-      }
+      // 混合变更:只剥**插入段内**的换行,既有换行不动,并同步修正 caret 与 composing。
+      final strippedBreaks = _stripCharsInRegion(
+        text: sanitizedText,
+        regionStart: rawDiff.start,
+        regionLen: rawDiff.inserted.length,
+        caret: caret,
+        composing: composing,
+        drop: (u) => u == 0x0A || u == 0x0D,
+      );
+      sanitizedText = strippedBreaks.text;
+      caret = strippedBreaks.caret;
+      composing = strippedBreaks.composing;
     }
 
     // 三段式 diff(对比上次值,caret 锚定):公共前缀/后缀 → 中段即变更。
     final diff = diffWithCaret(prev.text, sanitizedText, caret);
-
-    var composing = value.composing;
-    // macOS 中文 IME quirk(appflowy non_delta_input_service.dart L274):
-    // composing collapsed 时视为无 composing,否则退格删净预编辑后
-    // IME 不再继续上报删除。M1 先复刻,真机验证后再收窄条件。
-    if (defaultTargetPlatform == TargetPlatform.macOS &&
-        composing.isValid &&
-        composing.isCollapsed) {
-      composing = TextRange.empty;
-    }
+    final composingActive = composing.isValid && !composing.isCollapsed;
 
     if (diff == null) {
-      final isEcho = _isRecentEcho(rawValue);
+      final sameAsLastSent =
+          rawValue.text == _lastSent.text &&
+          rawValue.selection == _lastSent.selection;
+      final isEcho = _isRecentEcho(rawValue) || sameAsLastSent;
       _lastSent = rawValue;
+      final rawActive = state.textBlockById(blockId);
+      final activeBlock =
+          rawActive == null ? null : state.displayBlockFor(rawActive);
+      final docLen = activeBlock?.content.length ?? sanitizedText.length;
+      final shiftedComposing = _shiftRange(composing, offsetBase, docLen);
       // 文本没变 = 平台侧的纯光标/composing 通知。composing 活跃时采纳
       // (候选窗交互);其余**回显忽略**(macOS 引擎滞后回显 setEditingState,
       // 拖选/快速输入时按回显动选区会折叠拖选/搬光标 —— 回显必命中
-      // _recentSent 指纹);**非回显 = 平台主动选区变化**,采纳:macOS
-      // 菜单栏 Edit > Select All(Cmd+A 被 NSMenu 拦截,直接操作引擎
-      // NSTextView 后发回全选选区,不走键事件也不走 performSelector)。
-      if (composing.isValid && !composing.isCollapsed) {
+      // _recentSent 指纹或与 _lastSent 相等);**非回显 = 平台主动选区变化**,
+      // 采纳：全选形状升格为全文档 selectAll，其余精准同步为块内选区
+      // （如 Android GBoard 空格滑移光标、软键盘方向键）。
+      if (composingActive) {
         state.imeReplace(
           blockId,
           0,
           0,
           '',
-          caretOffset: value.selection.extentOffset.clamp(
-            0,
-            sanitizedText.length,
-          ),
-          composing: composing,
+          caretOffset: (offsetBase + caret).clamp(0, docLen),
+          composing: shiftedComposing,
         );
       } else if (state.hasComposing) {
         // composing 刚结束的收尾通知(无文本变化):清标记 + 封历史口。
         // Windows(微软拼音)上屏是两步:先发「文本+composing(选区仍
         // 滞后在拼音组首)」,再发本通知(composing 清空 + **最终光标**)。
-        // 收尾通知里的选区才是上屏后的真实光标,必须采纳 —— 否则光标
-        // 停在组首,表现为"打完字光标跳到文字前面"。
         if (value.selection.isValid) {
           state.imeReplace(
             blockId,
             0,
             0,
             '',
-            caretOffset: value.selection.extentOffset.clamp(
-              0,
-              sanitizedText.length,
-            ),
+            caretOffset: (offsetBase + caret).clamp(0, docLen),
           );
         } else {
           state.updateComposing(TextRange.empty);
         }
         state.sealHistory();
-        // 上屏收尾补判 input rules:本通知**没有文本变化**(走的就是
-        // diff==null 这条路),下面按 diff.inserted 触发的常规路径进不来。
-        //
-        // 真机失效顺序:先打 `**`,再打拼音,再打闭合 `**`,最后上屏 ——
-        // 敲 `*` 时拼音还在 composing 里,规则按约定跳过;上屏后没人再判
-        // 一次,`**编辑器**` 就永远停在字面星号(`~~x~~` 同理)。
-        //
-        // typedChar 取光标前一字符:上屏后它就是这段输入的收尾字符。
         _tryRulesAfterCommit(blockId);
-        // 规则命中会改文档(`~~x~~` 转换要删掉四个波浪号),而这条路
-        // **原本直接 return**,跳过了下方常规路径的 reconcile —— 平台
-        // 窗口留着转换前的旧文本,`_lastSent` 与文档从此失同步,之后每
-        // 一击的 diff 全部错位(真机复现:先打 `~~~~`,光标插中间再打
-        // 中文,拼音一段段堆进正文)。这里补同一条回喂。
-        final afterRules = state.textBlockById(blockId);
-        if (afterRules != null && afterRules.content.text != value.text) {
+        final rawAfterRules = state.textBlockById(blockId);
+        final afterRules = rawAfterRules == null
+            ? null
+            : state.displayBlockFor(rawAfterRules);
+        if (slice != null ||
+            (afterRules != null && afterRules.content.text != value.text)) {
+          _composingSlice = null;
           syncFromState(show: false, force: true);
         }
+      } else if (slice != null) {
+        _composingSlice = null;
+        syncFromState(show: false, force: true);
       } else if (!isEcho && value.selection.isValid) {
-        // 只认**全选形状**(0..len):菜单 Edit 唯一主动发的选区就是
-        // Select All;其余非回显纯选区通知维持忽略(回显可能带轻微
-        // 变形的陈旧光标,全盘采纳会重蹈"拖选被折叠"覆辙)。
         final lo = value.selection.baseOffset;
         final hi = value.selection.extentOffset;
         final len = sanitizedText.length;
         if (len > 0 && ((lo == 0 && hi == len) || (lo == len && hi == 0))) {
           _log('adopt platform selectAll (menu)');
+          _recentSent.clear();
           state.selectAll();
+        } else {
+          final base = (offsetBase + lo).clamp(0, docLen);
+          final extent = (offsetBase + hi).clamp(0, docLen);
+          final nextSelection = EditorSelection(
+            base: EditorPosition(blockId: blockId, offset: base),
+            extent: EditorPosition(blockId: blockId, offset: extent),
+          );
+          if (state.selection != nextSelection) {
+            _log('adopt platform selection $base..$extent');
+            _recentSent.clear();
+            state.updateSelection(nextSelection);
+          }
         }
       }
       return;
@@ -604,53 +1049,72 @@ class EditorImeClient with TextInputClient {
 
     final wasComposing = state.hasComposing;
 
-    // 幻造哨兵防御:新插入段里的 FFFC 一律剥(原子只能经 insertAtom/
-    // fromInlines 建立;IME 不可能合法产生哨兵)。窗口既有 FFFC 不受影响
-    // (它们在 diff 的公共前后缀里)。
-    final cleanInserted = EditableTextContent.sanitizeText(diff.inserted);
-    final phantomCount = diff.inserted.length - cleanInserted.length;
+    // 幻造哨兵防御:新插入段里的 FFFC 一律剥,并同步修正 caret 与 composing。
+    final atomCodeUnit = kAtomChar.codeUnitAt(0);
+    final strippedPhantoms = _stripCharsInRegion(
+      text: sanitizedText,
+      regionStart: diff.start,
+      regionLen: diff.inserted.length,
+      caret: caret,
+      composing: composing,
+      drop: (u) => u == atomCodeUnit,
+    );
+    final cleanInserted = strippedPhantoms.region;
+    final cleanTextLen = strippedPhantoms.text.length;
+    final cleanCaret = strippedPhantoms.caret;
+    final cleanComposing = strippedPhantoms.composing;
+    final cleanComposingActive =
+        cleanComposing.isValid && !cleanComposing.isCollapsed;
+    final nextDocLen = offsetBase + cleanTextLen + (slice?.suffixLen ?? 0);
+    final shiftedComposing = _shiftRange(cleanComposing, offsetBase, nextDocLen);
 
     state.imeReplace(
       blockId,
-      diff.start,
-      diff.oldEnd,
+      offsetBase + diff.start,
+      offsetBase + diff.oldEnd,
       cleanInserted,
-      caretOffset: (caret - phantomCount).clamp(
-        0,
-        sanitizedText.length - phantomCount,
-      ),
-      composing: composing,
+      caretOffset: (offsetBase + cleanCaret).clamp(0, nextDocLen),
+      composing: shiftedComposing,
     );
 
     // 只在「composition 刚结束」时封口(一次拼音上屏 = 一个 undo 步)。
-    // 不能对每个无 composing 的按键都 seal —— 那会让英文/数字连续输入
-    // 逐字符成 undo 步(真机日志:56 连击后 undo 出 56 级瀑布)。普通
-    // 连续打字保持开组,由空闲定时(EditorState)/结构操作/点击封口。
-    if (wasComposing && (!composing.isValid || composing.isCollapsed)) {
+    if (wasComposing && !cleanComposingActive) {
       state.sealHistory();
     }
 
     _lastSent = rawValue;
 
-    // input rules(markdown 快捷语法):文本落地且无 composing 后,按
-    // 末字符尝试(`# `→标题、`**x**`→粗体…)。命中即改文档 —— 走下方
-    // reconcile 统一回喂平台。hr 请求上抛视图层(岛由 cook 链路产)。
-    final composingActive = composing.isValid && !composing.isCollapsed;
-    if (!composingActive && cleanInserted.isNotEmpty) {
-      _applyInputRules(blockId, cleanInserted[cleanInserted.length - 1]);
-    } else if (!composingActive && wasComposing) {
+    // input rules(markdown 快捷语法):文本落地且无 composing 后,按末字符尝试。
+    if (!cleanComposingActive && cleanInserted.isNotEmpty) {
+      _runInputRulesSafely(
+        blockId,
+        typedChar: cleanInserted[cleanInserted.length - 1],
+      );
+    } else if (!cleanComposingActive && wasComposing) {
       // 上屏同时还带了文本变化(部分 IME 会把最后一个字符和上屏合并发)
       _tryRulesAfterCommit(blockId);
     }
 
-    // reconcile:若应用后文档与**平台窗口的实际内容**不一致(编辑器改写
-    // 了内容,比如剥了 '\n'/幻造 FFFC/input rule 转换),回喂纠正。对比
-    // 基准必须是 value.text(平台原文)而非 sanitizedText —— 剥过 '\n'
-    // 时文档恰好等于 sanitizedText,拿它对比恒不触发,平台窗口里多出的
-    // '\n' 就永远留在那,_lastSent 与文档从此失同步,下一击键的 diff
-    // 全部错位。
-    final now = state.textBlockById(blockId);
-    if (now != null && now.content.text != value.text) {
+    final rawNow = state.textBlockById(blockId);
+    final now = rawNow == null ? null : state.displayBlockFor(rawNow);
+    if (slice != null) {
+      if (!cleanComposingActive) {
+        // 跨段组字结束上屏：回喂合并后的完整段落上下文。
+        _composingSlice = null;
+        syncFromState(show: false, force: true);
+      } else if (now != null) {
+        final sliceEnd = now.content.length - slice.suffixLen;
+        final currentWindow =
+            sliceEnd >= slice.prefixLen
+                ? now.content.text.substring(slice.prefixLen, sliceEnd)
+                : null;
+        if (currentWindow != value.text) {
+          _composingSlice = null;
+          syncFromState(show: false, force: true);
+        }
+      }
+    } else if (now != null && now.content.text != value.text) {
+      // reconcile:若应用后文档与**平台窗口的实际内容**不一致,回喂纠正。
       syncFromState(show: false, force: true);
     }
   }
@@ -744,9 +1208,22 @@ class EditorImeClient with TextInputClient {
 
   @override
   void connectionClosed() {
+    _crossSelectionWindow = false;
+    _crossWindowSlices = null;
+    _composingSlice = null;
+    _lastComposingRect = null;
     _connection = null;
     _attachedBlockId = null;
     _lastSent = TextEditingValue.empty;
+    _recentSent.clear();
+    if (state.hasComposing) {
+      _applyingPlatformUpdate = true;
+      try {
+        state.updateComposing(TextRange.empty);
+      } finally {
+        _applyingPlatformUpdate = false;
+      }
+    }
   }
 
   @override

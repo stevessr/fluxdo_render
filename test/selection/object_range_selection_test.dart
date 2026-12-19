@@ -1,3 +1,4 @@
+import 'package:cupertino_ui/cupertino_ui.dart' show CupertinoTextMagnifier;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
@@ -165,15 +166,46 @@ void main() {
           final rect = c.registry.byId(order[1].id)!.globalRect()!;
           final touch = await tester.startGesture(textPoint(c, 0, 7));
           await tester.pump(const Duration(milliseconds: 650));
-          expect(c.selection?.isCollapsed, isFalse);
-          await touch.moveTo(rect.centerRight - const Offset(4, 0));
-          await tester.pump();
-          expect(c.selection!.extent.blockId, order[1].id);
-          expect(c.selection!.extent.renderOffset, 1);
-          await touch.moveTo(textPoint(c, 2, 8));
-          await tester.pump();
-          expect(c.selection!.extent.blockId, order[2].id);
-          await touch.up();
+          if (platform == TargetPlatform.iOS && editing) {
+            // WP2-2C：iOS 编辑态无论此前是否聚焦，长按直接落精确折叠光标并弹出放大镜。
+            expect(state!.selection?.isCollapsed, isTrue);
+            expect(find.byType(CupertinoTextMagnifier), findsOneWidget);
+            await touch.up();
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 200));
+            expect(find.byType(CupertinoTextMagnifier), findsNothing);
+
+            // 继续通过双击按住拖选验证「拖入对象块，再拖出」的跨块对象选区不变量。
+            final startPt = textPoint(c, 0, 7);
+            await tester.tapAt(startPt, kind: PointerDeviceKind.touch);
+            await tester.pump(const Duration(milliseconds: 70));
+            final drag = await tester.startGesture(
+              startPt,
+              kind: PointerDeviceKind.touch,
+            );
+            await tester.pump(const Duration(milliseconds: 30));
+            await drag.moveBy(const Offset(35, 0));
+            await tester.pump(const Duration(milliseconds: 30));
+            expect(c.selection?.isCollapsed, isFalse);
+            await drag.moveTo(rect.centerRight - const Offset(4, 0));
+            await tester.pump();
+            expect(c.selection!.extent.blockId, order[1].id);
+            expect(c.selection!.extent.renderOffset, 1);
+            await drag.moveTo(textPoint(c, 2, 8));
+            await tester.pump();
+            expect(c.selection!.extent.blockId, order[2].id);
+            await drag.up();
+          } else {
+            expect(c.selection?.isCollapsed, isFalse);
+            await touch.moveTo(rect.centerRight - const Offset(4, 0));
+            await tester.pump();
+            expect(c.selection!.extent.blockId, order[1].id);
+            expect(c.selection!.extent.renderOffset, 1);
+            await touch.moveTo(textPoint(c, 2, 8));
+            await tester.pump();
+            expect(c.selection!.extent.blockId, order[2].id);
+            await touch.up();
+          }
           await tester.pumpWidget(const SizedBox());
         } finally {
           debugDefaultTargetPlatformOverride = null;

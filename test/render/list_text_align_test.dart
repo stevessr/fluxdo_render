@@ -5,16 +5,17 @@ library;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fluxdo_render/src/config/typography_spec.dart';
 import 'package:fluxdo_render/src/node/node.dart';
-import 'package:fluxdo_render/src/render/list_item_layout.dart';
 import 'package:fluxdo_render/src/render/node_factory.dart';
 
 import '../test_text_finders.dart';
 
 void main() {
-  // 测试表面 800 宽;bodyMedium 14 → list 左 padding 2.5em = 35,
-  // 内容区 [35, 800]。
-  const contentLeft = 35.0;
+  // 直接构造 NodeFactory 时使用紧凑档。
+  const spec = FluxdoTypographySpec.compact;
+  final contentLeft = spec.baseFontSize * spec.listIndentEm(0);
+  const markerGap = 15 * 0.50;
   const surfaceWidth = 800.0;
 
   Widget pumpList(TextAlign? align) => MaterialApp(
@@ -44,11 +45,15 @@ void main() {
         moreOrLessEquals((contentLeft + surfaceWidth) / 2, epsilon: 2),
         reason: '内容未居中: $textRect');
 
-    // marker 右缘 = 内容左缘 - kGapVsMarker(悬挂跟随,而非钉在列表左缘)。
-    final markerRight =
-        tester.getRect(find.byKey(const ValueKey('ul_marker_disc'))).right;
-    expect(textRect.left - markerRight, moreOrLessEquals(kGapVsMarker, epsilon: 1),
-        reason: 'marker 未跟随内容');
+    // marker 右缘 = 内容左缘 - markerGap(悬挂跟随,而非钉在列表左缘)。
+    final markerRight = tester
+        .getRect(find.byKey(const ValueKey('ul_marker_disc')))
+        .right;
+    expect(
+      textRect.left - markerRight,
+      moreOrLessEquals(markerGap, epsilon: 1),
+      reason: 'marker 未跟随内容',
+    );
   });
 
   testWidgets('右对齐列表:内容右缘贴内容区右缘', (tester) async {

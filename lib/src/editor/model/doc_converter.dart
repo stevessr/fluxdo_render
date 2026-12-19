@@ -33,7 +33,7 @@ bool isEditableInline(InlineNode n) => switch (n) {
       TextRun() || LineBreakRun() || EmojiRun() || MentionRun() => true,
       // local date chip:行内原子(emoji/mention 同机制),编辑态显示
       // 服务端预渲染文本,序列化写回 [date=…] BBCode
-      LocalDateRun() => true,
+      ChecklistRun() || LocalDateRun() => true,
       // 图片 = 行内原子,无条件(官方 ProseMirror image 就是 inline:true,
       // 无图片块级概念)。upload 可缩放图/lightbox 大图也原子化 —— 选中
       // 后的工具条(缩放/删除/alt/加网格)由宿主浮层承载,查看器在
@@ -443,7 +443,7 @@ List<BlockNode> _buildLevel(
         }
       }
       final children = _buildLevel(run, level + 1, nextId);
-      out.add(_wrapInFrame(frame, children, nextId));
+      out.addAll(_wrapInFrame(frame, children, nextId));
       continue;
     }
 
@@ -471,48 +471,59 @@ List<BlockNode> _buildLevel(
 }
 
 /// 容器帧 → 对应的阅读端容器节点。
-BlockNode _wrapInFrame(
+List<BlockNode> _wrapInFrame(
   ContainerFrame frame,
   List<BlockNode> children,
   String Function() nextId,
-) =>
-    switch (frame) {
-      QuoteFrame() => BlockquoteNode(aiGenerated: frame.aiGenerated, id: nextId(), children: children),
-      QuoteCardFrame(
-        :final username,
-        :final displayName,
-        :final postNumber,
-        :final topicId,
-        :final full,
-      ) =>
-        QuoteCardNode(
-          aiGenerated: frame.aiGenerated,
-          id: nextId(),
-          username: username,
-          displayName: displayName,
-          postNumber: postNumber,
-          topicId: topicId,
-          full: full,
-          children: children,
-        ),
-      SpoilerFrame() => SpoilerBlockNode(id: nextId(), children: children),
-      DetailsFrame(:final summary, :final open) => DetailsNode(
-          aiGenerated: frame.aiGenerated,
-          id: nextId(),
-          summary: summary,
-          children: children,
-          initiallyOpen: open,
-        ),
-      CalloutFrame(:final kind, :final typeRaw, :final title, :final foldable) =>
-        CalloutNode(
-          id: nextId(),
-          kind: kind,
-          typeRaw: typeRaw,
-          title: title,
-          foldable: foldable,
-          children: children,
-        ),
-    };
+) => switch (frame) {
+  ExcerptFrame() || TocFrame() => children,
+  QuoteFrame() => [
+    BlockquoteNode(
+      aiGenerated: frame.aiGenerated,
+      id: nextId(),
+      children: children,
+    ),
+  ],
+  QuoteCardFrame(
+    :final username,
+    :final displayName,
+    :final postNumber,
+    :final topicId,
+    :final full,
+  ) =>
+    [
+      QuoteCardNode(
+        aiGenerated: frame.aiGenerated,
+        id: nextId(),
+        username: username,
+        displayName: displayName,
+        postNumber: postNumber,
+        topicId: topicId,
+        full: full,
+        children: children,
+      ),
+    ],
+  SpoilerFrame() => [SpoilerBlockNode(id: nextId(), children: children)],
+  DetailsFrame(:final summary, :final open) => [
+    DetailsNode(
+      aiGenerated: frame.aiGenerated,
+      id: nextId(),
+      summary: summary,
+      children: children,
+      initiallyOpen: open,
+    ),
+  ],
+  CalloutFrame(:final kind, :final typeRaw, :final title, :final foldable) => [
+    CalloutNode(
+      id: nextId(),
+      kind: kind,
+      typeRaw: typeRaw,
+      title: title,
+      foldable: foldable,
+      children: children,
+    ),
+  ],
+};
 
 /// 单个非列表文本块 → 节点。
 BlockNode _textBlockToNode(TextBlock block, String Function() nextId) {

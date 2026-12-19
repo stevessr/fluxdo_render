@@ -17,8 +17,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fluxdo_render/editor.dart';
 import 'package:fluxdo_render/src/editor/widget/editable_paragraph.dart';
 import 'package:fluxdo_render/src/flatten/inline_flattener.dart';
+import 'package:fluxdo_render/src/flatten/keycap.dart';
 import 'package:fluxdo_render/src/node/inline_node.dart'
-    show EditingDelimiterRun, EmojiRun;
+    show EditingDelimiterRun, EmojiRun, HiddenSyntaxRun;
 
 void main() {
   const flattener = InlineFlattener();
@@ -141,7 +142,11 @@ void main() {
         ),
         (
           const MarkSpan(start: 0, end: 1, kind: MarkKind.monospaceStyle),
-          '<kbd>x</kbd>',
+          '<samp>x</samp>',
+        ),
+        (
+          const MarkSpan(start: 0, end: 1, kind: MarkKind.kbd),
+          '<kbd>${kKeycapStart.text}x${kKeycapEnd.text}</kbd>',
         ),
       ];
 
@@ -196,9 +201,9 @@ void main() {
   });
 
   group('末端打字延伸(inclusive marks)', () {
-    test('inlineCode 在 ir 下不物化:末端打字延伸、移动逐字符、退格删字', () {
-      // inlineCode 不可物化(物化后内容里的 `*` 等会裸奔与外部配对),
-      // ir 下保持 mark 态走投影显形;交互与 wysiwyg 完全一致。
+    test('inlineCode 在 ir 下经活跃块源缓冲展开:内侧打字延伸、逐字符移动、退格删字', () {
+      // 混合路线 B' 下 inlineCode 在 IR 活跃源缓冲中安全展开为 `` `code` ``，
+      // 内部 `*`/`~`/`_` 受代码跨度隔离保护，L1 权威块保持折叠。
       final state = EditorState(blocks: [
         TextBlock(
           id: 'e_0',
@@ -212,33 +217,40 @@ void main() {
       ])
         ..mode = EditorMode.ir;
       addTearDown(state.dispose);
-      // 光标进 mark:不物化,文本原样
+      final revBefore = state.docRevision;
+      // 光标进 mark:L1 权威块不变，活跃源缓冲展开为 ``a `code` b``
       state.updateSelection(const EditorSelection.collapsed(
           EditorPosition(blockId: 'e_0', offset: 4)));
-      var c = (state.blocks.first as TextBlock).content;
-      expect(c.text, 'a code b', reason: 'inlineCode 不物化');
-      expect(c.marks.single.kind, MarkKind.inlineCode);
-      // 末端打字延伸(ProseMirror code mark 默认 inclusive)
+      var l1 = (state.blocks.first as TextBlock).content;
+      expect(l1.text, 'a code b', reason: '纯移光标不得改写 L1 权威块');
+      expect(l1.marks.single.kind, MarkKind.inlineCode);
+      expect(state.docRevision, revBefore);
+      expect(
+        state.displayBlockFor(state.blocks.first as TextBlock).content.text,
+        'a `code` b',
+      );
+      // 移到闭反引号内侧末尾（源偏移 7: ``a `code|` b``）打字延伸
+      state.updateSelection(const EditorSelection.collapsed(
+          EditorPosition(blockId: 'e_0', offset: 7)));
+      state.insertText('X');
+      l1 = (state.blocks.first as TextBlock).content;
+      expect(l1.text, 'a codeX b');
+      expect(l1.marks.single.end, 7, reason: '闭反引号内侧打字 = 继续代码');
+      state.undo();
+      // 源坐标内逐字符移动
       state.updateSelection(const EditorSelection.collapsed(
           EditorPosition(blockId: 'e_0', offset: 6)));
-      state.insertText('X');
-      c = (state.blocks.first as TextBlock).content;
-      expect(c.marks.single.end, 7, reason: '代码尾打字 = 继续代码');
-      state.undo();
-      // 移动逐字符,无停位
-      state.updateSelection(const EditorSelection.collapsed(
-          EditorPosition(blockId: 'e_0', offset: 5)));
-      state.moveCaretHorizontal(1);
-      expect(state.selection!.extent.offset, 6);
       state.moveCaretHorizontal(1);
       expect(state.selection!.extent.offset, 7);
-      // 末端退格 = 删字收缩
+      state.moveCaretHorizontal(1);
+      expect(state.selection!.extent.offset, 8);
+      // 闭反引号内侧末尾退格 = 删字收缩
       state.updateSelection(const EditorSelection.collapsed(
-          EditorPosition(blockId: 'e_0', offset: 6)));
+          EditorPosition(blockId: 'e_0', offset: 7)));
       state.backspace();
-      c = (state.blocks.first as TextBlock).content;
-      expect(c.text, 'a cod b');
-      expect(c.marks.single.end, 5);
+      l1 = (state.blocks.first as TextBlock).content;
+      expect(l1.text, 'a cod b');
+      expect(l1.marks.single.end, 5);
     });
 
     test('insertText 在 mark 末端:格式延伸覆盖新字符', () {
@@ -349,50 +361,70 @@ void main() {
 
     TextBlock first(EditorState s) => s.blocks.first as TextBlock;
 
+    EditableTextContent displayOf(EditorState s) =>
+        s.displayBlockFor(first(s)).content;
+
+    bool isRevealed(EditorState s) {
+      final reveal = s.irEffectiveRevealOffsetFor('e_0');
+      final inlines = displayOf(s).toInlines(
+        forEditing: true,
+        syntaxHighlight: true,
+        revealMarkdownAt: reveal,
+        hideUnrevealedDelimiters: true,
+      );
+      return inlines.whereType<HiddenSyntaxRun>().isEmpty;
+    }
+
     EditableTextContent midMark() => EditableTextContent(
           text: 'ab bold cd',
           marks: const [MarkSpan(start: 3, end: 7, kind: MarkKind.strong)],
         );
 
-    test('光标落进 mark → 整簇物化为字面,caret 映射到字面坐标', () {
+    test('光标落进 mark → 活跃源缓冲展开,L1 零写库,caret 映射到源坐标', () {
       final s = makeState(midMark());
+      final revBefore = s.docRevision;
       caretAt(s, 5); // 'ab bo|ld cd'
-      final c = first(s).content;
-      expect(c.text, 'ab **bold** cd', reason: '文本变真实字面');
-      expect(c.marks, isEmpty, reason: 'mark 摘除');
+      expect(first(s).content.text, 'ab bold cd', reason: 'L1 权威块零改写');
+      expect(first(s).content.marks, hasLength(1));
+      expect(s.docRevision, revBefore);
+      final disp = displayOf(s);
+      expect(disp.text, 'ab **bold** cd', reason: '活跃源缓冲展开为可编辑源语法');
+      expect(disp.marks, isEmpty);
+      expect(isRevealed(s), isTrue);
       expect(s.selection!.extent.offset, 7,
           reason: '开定界符 `**` 在光标前插入 → +2');
-      expect(s.canUndo, isFalse, reason: '物化不进 undo');
+      expect(s.canUndo, isFalse, reason: '纯移光标展开不进 undo');
     });
 
-    test('延迟收口:down 落进 mark 不物化,定性单击后才物化', () {
+    test('延迟收口:down 落进 mark 冻结揭示,拖选退回折叠态,定性单击后解锁展开', () {
       // 手势按下路径(deferIrReconcile):按下瞬间分不清点击/拖选起点,
-      // 不得立即物化 —— 从 mark 内部起拖时文本回流会让选区锚点错位。
+      // 初始冻结揭示偏移(freeze == true 时返回 null),避免从 mark 内部起拖时文字回流。
       final s = makeState(midMark());
+      final revBefore = s.docRevision;
       s.updateSelection(
         const EditorSelection.collapsed(
             EditorPosition(blockId: 'e_0', offset: 5)),
         deferIrReconcile: true,
       );
-      expect(first(s).content.text, 'ab bold cd',
-          reason: 'down 阶段形态不变');
-      expect(first(s).content.marks, hasLength(1));
+      expect(first(s).content.text, 'ab bold cd', reason: 'L1 形态不变');
+      expect(s.irEffectiveRevealOffsetFor('e_0', freeze: true), isNull,
+          reason: 'down 阶段冻结揭示偏移，视图保持折叠不顶跑文字');
+      expect(s.docRevision, revBefore);
 
-      // 定性为拖选:扩成 range,cancel 延迟收口 → 全程不物化
+      // 定性为拖选:扩成 range,cancel 延迟收口 → 退回 L1 折叠态
       s.cancelDeferredIrReconcile();
       s.updateSelection(
         const EditorSelection(
-          base: EditorPosition(blockId: 'e_0', offset: 5),
-          extent: EditorPosition(blockId: 'e_0', offset: 9),
+          base: EditorPosition(blockId: 'e_0', offset: 7),
+          extent: EditorPosition(blockId: 'e_0', offset: 13),
         ),
         deferIrReconcile: true,
       );
       s.commitDeferredIrReconcile(); // panEnd:终态 range → no-op
-      expect(first(s).content.text, 'ab bold cd',
-          reason: '选择存续期间不展开');
+      expect(displayOf(s).text, 'ab bold cd', reason: '选择存续期间退回折叠态');
       expect(first(s).content.marks, hasLength(1));
 
-      // 定性为单击(tapUp):补收口 → 物化
+      // 定性为单击(tapUp):补收口 → 实时揭示偏移可用，活跃源缓冲已展开
       final s2 = makeState(midMark());
       s2.updateSelection(
         const EditorSelection.collapsed(
@@ -400,103 +432,112 @@ void main() {
         deferIrReconcile: true,
       );
       s2.commitDeferredIrReconcile();
-      expect(first(s2).content.text, 'ab **bold** cd');
+      expect(displayOf(s2).text, 'ab **bold** cd');
       expect(s2.selection!.extent.offset, 7);
-      // 重复 commit 幂等(无挂起 = no-op,不会把驻留态错误重物化)
+      expect(s2.irEffectiveRevealOffsetFor('e_0', freeze: false), 7);
+      // 重复 commit 幂等
       s2.commitDeferredIrReconcile();
-      expect(first(s2).content.text, 'ab **bold** cd');
+      expect(displayOf(s2).text, 'ab **bold** cd');
     });
 
-    test('边界含语义:贴 start/end 也进入物化,光标落定界符外侧', () {
+    test('边界含语义:贴 start/end 也进入展开态,光标落定界符外侧', () {
       final sStart = makeState(midMark());
       caretAt(sStart, 3); // 贴 start
-      expect(first(sStart).content.text, 'ab **bold** cd');
+      expect(first(sStart).content.text, 'ab bold cd');
+      expect(displayOf(sStart).text, 'ab **bold** cd');
       expect(sStart.selection!.extent.offset, 3,
-          reason: 'start 处物化停开定界符前(外侧)');
+          reason: 'start 处展开停开定界符前(外侧)');
 
       final sEnd = makeState(midMark());
       caretAt(sEnd, 7); // 贴 end
-      expect(first(sEnd).content.text, 'ab **bold** cd');
+      expect(first(sEnd).content.text, 'ab bold cd');
+      expect(displayOf(sEnd).text, 'ab **bold** cd');
       expect(sEnd.selection!.extent.offset, 11,
-          reason: 'end 处物化停闭定界符后(外侧)—— 此处打字落格式外');
+          reason: 'end 处展开停闭定界符后(外侧)—— 此处打字落格式外');
     });
 
-    test('字面区内左右移动逐字符;移出区间边界即折叠', () {
+    test('源缓冲内左右移动逐字符;移出区间边界即视觉折叠且零写库', () {
       final s = makeState(midMark());
-      caretAt(s, 6); // 物化,caret 8('ab **bol|d** cd')
+      final revBefore = s.docRevision;
+      caretAt(s, 6); // 源缓冲展开,caret 8('ab **bol|d** cd')
       expect(s.selection!.extent.offset, 8);
       s.moveCaretHorizontal(1); // 9 = 内容尾
       expect(s.selection!.extent.offset, 9);
-      s.moveCaretHorizontal(1); // 10 = 闭定界符中间,真实坐标
+      s.moveCaretHorizontal(1); // 10 = 闭定界符中间,真实源坐标
       expect(s.selection!.extent.offset, 10);
-      expect(first(s).content.text, 'ab **bold** cd',
-          reason: '仍在区间内部,守卫保持展开');
-      s.moveCaretHorizontal(1); // 11 = 区间边界:闭区间守卫,仍驻留
-      expect(first(s).content.text, 'ab **bold** cd',
-          reason: '贴边不折(在边界补字符是正当编辑)');
-      s.moveCaretHorizontal(1); // 12 = 彻底离开 → 折叠
+      expect(isRevealed(s), isTrue, reason: '仍在区间内部,定界符保持显形');
+      s.moveCaretHorizontal(1); // 11 = 区间边界:闭区间仍显形
+      expect(isRevealed(s), isTrue, reason: '贴边不折');
+      s.moveCaretHorizontal(1); // 12 = 彻底离开 → 视觉折叠为 HiddenSyntaxRun
+      expect(s.selection!.extent.offset, 12);
+      expect(isRevealed(s), isFalse, reason: '离开闭区间后定界符零宽隐藏');
       expect(first(s).content.text, 'ab bold cd');
       expect(first(s).content.marks.single.kind, MarkKind.strong);
-      expect(s.selection!.extent.offset, 8, reason: '折叠后回内容坐标');
-      // 左移:8 在 mark.end(7)之外一格 → 再左移落 7(闭区间)重新物化
+      // 左移回 11(闭区间边界) → 重新显形
       s.moveCaretHorizontal(-1);
-      expect(first(s).content.text, 'ab **bold** cd',
-          reason: '左移回落 mark 区间即再物化');
+      expect(s.selection!.extent.offset, 11);
+      expect(isRevealed(s), isTrue, reason: '左移回落闭区间即再显形');
+      expect(s.docRevision, revBefore, reason: '全程纯移光标零递增 docRevision');
     });
 
-    test('字面区内退格删格式符字符,残余语法移出后按新语法折叠', () {
+    test('源缓冲内退格删格式符字符,残余语法实时同步按新语法折叠', () {
       final s = makeState(midMark());
-      caretAt(s, 4); // 物化 'ab **bold** cd'
+      caretAt(s, 4); // 源缓冲 'ab **bold** cd'
       caretAt(s, 5); // 'ab **|bold** cd'(开定界符后)
       s.backspace(); // 删掉一个开 `*`
-      var c = first(s).content;
-      expect(c.text, 'ab *bold** cd', reason: '格式符也是字符,退格即删');
-      expect(c.marks, isEmpty, reason: '光标驻留,字面保持不折');
-      expect(s.canUndo, isTrue, reason: '字面区内真实编辑记历史');
-      // 移出 → spin 按新语法折:*bold* 成 em,残尾 `*` 留字面
-      caretAt(s, c.length);
-      c = first(s).content;
-      expect(c.text, 'ab bold* cd');
-      expect(c.marks.single.kind, MarkKind.em, reason: '降级为斜体');
-      expect(c.marks.single.start, 3);
-      expect(c.marks.single.end, 7);
+      expect(displayOf(s).text, 'ab *bold** cd', reason: '格式符也是字符,退格即删');
+      expect(displayOf(s).marks, isEmpty);
+      expect(s.canUndo, isTrue, reason: '真实编辑记历史');
+      // L1 实时同步按新语法折:*bold* 成 em,残尾 `*` 留字面
+      var l1 = first(s).content;
+      expect(l1.text, 'ab bold* cd');
+      expect(l1.marks.single.kind, MarkKind.em, reason: '降级为斜体');
+      expect(l1.marks.single.start, 3);
+      expect(l1.marks.single.end, 7);
+      // 移出后视觉折叠且 L1 保持一致
+      caretAt(s, displayOf(s).length);
+      l1 = first(s).content;
+      expect(l1.text, 'ab bold* cd');
+      expect(l1.marks.single.kind, MarkKind.em);
     });
 
-    test('字面区内打字 = 纯文本插入(含末端)', () {
+    test('源缓冲内打字 = 纯文本插入(含内容末端)', () {
       final s = makeState(EditableTextContent(
         text: 'bold',
         marks: const [MarkSpan(start: 0, end: 4, kind: MarkKind.strong)],
       ));
-      caretAt(s, 4); // 物化 '**bold**',caret 8(闭定界符后 = 外侧)
+      caretAt(s, 4); // 源缓冲 '**bold**',caret 8(闭定界符后 = 外侧)
       expect(s.selection!.extent.offset, 8);
-      caretAt(s, 6); // 移回内容尾(闭区间守卫,字面保持)
+      caretAt(s, 6); // 移回内容尾
       s.insertText('x');
-      var c = first(s).content;
-      expect(c.text, '**boldx**', reason: '字面后追加纯文本,无延伸特判');
-      expect(c.marks, isEmpty);
-      // 字面占满整块,块内任意位置均驻留 → 失焦收口折叠
+      expect(displayOf(s).text, '**boldx**', reason: '内容尾追加纯文本');
+      expect(displayOf(s).marks, isEmpty);
+      expect(first(s).content.text, 'boldx', reason: 'L1 同步更新');
+      // 失焦收口释放源缓冲
       s.updateSelection(null);
-      c = first(s).content;
+      final c = first(s).content;
       expect(c.text, 'boldx');
+      expect(displayOf(s).text, 'boldx');
       expect(c.marks.single.kind, MarkKind.strong);
       expect(c.marks.single.end, 5);
     });
 
-    test('mark 末端进入后打字落格式外(Vditor 语义)', () {
+    test('mark 末端进入后打字落格式外', () {
       final s = makeState(EditableTextContent(
         text: 'bold',
         marks: const [MarkSpan(start: 0, end: 4, kind: MarkKind.strong)],
       ));
-      caretAt(s, 4); // 物化,caret 8 = 闭 `**` 后
-      s.insertText('x'); // 光标已在字面对外 → spin 折叠,x 是普通文本
+      caretAt(s, 4); // 源缓冲 '**bold**',caret 8 = 闭 `**` 后
+      s.insertText('x'); // 打在闭 `**` 外侧 → x 是普通文本，L1 同步为 bold(strong) + x
       final c = first(s).content;
       expect(c.text, 'boldx');
       expect(c.marks.single.kind, MarkKind.strong);
       expect(c.marks.single.end, 4, reason: '新打的 x 不在粗体内');
-      expect(s.selection!.extent.offset, 5);
+      expect(s.selection!.extent.offset, 9, reason: '源坐标推进至 **bold**x|');
+      expect(s.toFoldedPosition(s.selection!.extent).offset, 5);
     });
 
-    test('link 进入物化:label/href 全量可编辑,离开折叠', () {
+    test('link 活跃源缓冲展开:label/href 全量可编辑,L1 实时同步', () {
       final s = makeState(EditableTextContent(
         text: 'go here now',
         marks: const [
@@ -504,36 +545,39 @@ void main() {
         ],
       ));
       caretAt(s, 5);
-      var c = first(s).content;
-      expect(c.text, 'go [here](/t/1) now');
-      expect(c.marks, isEmpty);
+      expect(first(s).content.text, 'go here now', reason: '纯移光标零写库');
+      var disp = displayOf(s);
+      expect(disp.text, 'go [here](/t/1) now');
+      expect(disp.marks, isEmpty);
       expect(s.selection!.extent.offset, 6, reason: 'label 内原位平移 +1');
       // 编辑 href
-      final closeParen = c.text.indexOf(')');
+      final closeParen = disp.text.indexOf(')');
       s.updateSelection(EditorSelection.collapsed(
           EditorPosition(blockId: 'e_0', offset: closeParen)));
       s.insertText('23');
-      // 光标移出 → 折叠回 link,href 更新
-      caretAt(s, first(s).content.length);
-      c = first(s).content;
+      // 光标移出 → 视觉折叠，L1 href 已同步更新
+      caretAt(s, displayOf(s).length);
+      expect(isRevealed(s), isFalse);
+      final c = first(s).content;
       expect(c.text, 'go here now');
       expect(c.marks.single.kind, MarkKind.link);
       expect(c.marks.single.attr, '/t/123');
     });
 
-    test('inlineCode 不物化(投影显形兜底)', () {
+    test('inlineCode 经活跃源缓冲展开且 L1 零改写', () {
       final s = makeState(EditableTextContent(
         text: 'a code b',
         marks: const [MarkSpan(start: 2, end: 6, kind: MarkKind.inlineCode)],
       ));
       caretAt(s, 4);
-      final c = first(s).content;
-      expect(c.text, 'a code b');
-      expect(c.marks.single.kind, MarkKind.inlineCode);
+      final l1 = first(s).content;
+      expect(l1.text, 'a code b');
+      expect(l1.marks.single.kind, MarkKind.inlineCode);
+      expect(displayOf(s).text, 'a `code` b');
     });
 
-    test('嵌套簇整体物化;交错折不回的簇不物化(路过不毁格式)', () {
-      // 中部嵌套:strong 包 em,可安全往返 → 整簇展开
+    test('嵌套簇整体展开;交错可往返簇安全展开且离开无损', () {
+      // 中部嵌套:strong 包 em,可安全往返 → 整簇在活跃源缓冲展开
       final nested = makeState(EditableTextContent(
         text: 'abcd tail',
         marks: const [
@@ -541,17 +585,19 @@ void main() {
           MarkSpan(start: 1, end: 3, kind: MarkKind.em),
         ],
       ));
+      final revBefore = nested.docRevision;
       caretAt(nested, 2);
-      expect(first(nested).content.text, '**a*bc*d** tail');
-      expect(first(nested).content.marks, isEmpty);
+      expect(first(nested).content.text, 'abcd tail', reason: 'L1 零改写');
+      expect(displayOf(nested).text, '**a*bc*d** tail');
+      expect(displayOf(nested).marks, isEmpty);
       caretAt(nested, 14); // 移到 mark 外(闭区间之外)
+      expect(isRevealed(nested), isFalse);
       final back = first(nested).content;
-      expect(back.text, 'abcd tail', reason: '离开后整簇折回');
+      expect(back.text, 'abcd tail', reason: '离开后 L1 保持双 mark');
       expect(back.marks, hasLength(2));
+      expect(nested.docRevision, revBefore);
 
-      // 交错(em[0,3) + strong[1,3)):字面 `*a**bc***`。em 规则的
-      // 闭端 lookahead(cook 对齐)下该组合可正确折回原结构 —— 整簇
-      // 往返探针放行物化,离开后无损折回。
+      // 交错(em[0,3) + strong[1,3)):字面 `*a**bc***` 可安全往返 → 展开且失焦无损
       final skewed = makeState(EditableTextContent(
         text: 'abc',
         marks: const [
@@ -560,66 +606,70 @@ void main() {
         ],
       ));
       caretAt(skewed, 2);
-      expect(first(skewed).content.text, '*a**bc***');
+      expect(displayOf(skewed).text, '*a**bc***');
       skewed.updateSelection(null); // 失焦收口
       final c = first(skewed).content;
       expect(c.text, 'abc', reason: '往返无损');
       expect(c.marks, hasLength(2));
     });
 
-    test('undo:字面区内编辑记历史,快照回到编辑时刻的物化态', () {
+    test('undo:源缓冲内编辑记历史,一步回滚且 L1 与展开态一致', () {
       final s = makeState(EditableTextContent(
         text: 'bold',
         marks: const [MarkSpan(start: 0, end: 4, kind: MarkKind.strong)],
       ));
-      caretAt(s, 2); // 物化 '**bold**',caret 4
-      s.insertText('X'); // '**boXld**'
+      caretAt(s, 2); // 源缓冲 '**bold**',caret 4
+      s.insertText('X'); // 源缓冲 '**boXld**', L1 'boXld'
       s.sealHistory();
-      s.updateSelection(null); // 字面占满整块,失焦收口 → boXld + strong
+      s.updateSelection(null); // 失焦收口 → boXld + strong
       expect(first(s).content.text, 'boXld');
       s.undo();
-      final c = first(s).content;
-      expect(c.text, '**bold**',
-          reason: 'undo 快照 = 编辑时刻的物化态字面(折叠不进历史)');
-      expect(c.marks, isEmpty);
-      expect(s.selection!.extent.offset, 4,
-          reason: '光标回编辑点 = 守卫成立,字面保持');
-      // 字面占满整块 → 失焦收口照常折叠回 mark
+      expect(first(s).content.text, 'bold', reason: 'L1 一步回滚到编辑前');
+      expect(first(s).content.marks.single.kind, MarkKind.strong);
+      expect(displayOf(s).text, '**bold**', reason: '活跃源缓冲同步恢复展开态');
+      expect(s.selection!.extent.offset, 4, reason: '光标回编辑点');
+      // 失焦收口释放源缓冲
       s.updateSelection(null);
       expect(first(s).content.text, 'bold');
+      expect(displayOf(s).text, 'bold');
       expect(first(s).content.marks.single.kind, MarkKind.strong);
     });
 
-    test('imeReplace 纯移动(平台方向键)同样走进入物化/离开折叠', () {
+    test('imeReplace 纯移动(平台方向键)同样走展开/视觉折叠且零写库', () {
       final s = makeState(EditableTextContent(
         text: 'bold tail',
         marks: const [MarkSpan(start: 0, end: 4, kind: MarkKind.strong)],
       ));
-      caretAt(s, 2); // 物化 '**bold** tail'
-      expect(first(s).content.text, '**bold** tail');
+      final revBefore = s.docRevision;
+      caretAt(s, 2); // 源缓冲 '**bold** tail'
+      expect(displayOf(s).text, '**bold** tail');
+      expect(isRevealed(s), isTrue);
       s.imeReplace('e_0', 12, 12, '', caretOffset: 12); // 纯移动出区间
-      expect(first(s).content.text, 'bold tail', reason: '纯移动收口折叠');
+      expect(isRevealed(s), isFalse, reason: '纯移动离开闭区间后视觉折叠');
+      expect(first(s).content.text, 'bold tail');
       expect(first(s).content.marks.single.kind, MarkKind.strong);
+      expect(s.docRevision, revBefore);
     });
 
-    test('range 选区不触发物化;物化字面在扩选期间保持(布局稳定)', () {
-      // mark 态起手:range 覆盖 mark 不物化(选择中不动布局)
+    test('range 选区不触发展开;展开态扩选期间源缓冲保持(布局稳定)', () {
+      // mark 态起手:range 覆盖 mark 不展开(选择中不动布局)
       final s = makeState(midMark());
       s.updateSelection(const EditorSelection(
         base: EditorPosition(blockId: 'e_0', offset: 2),
         extent: EditorPosition(blockId: 'e_0', offset: 8),
       ));
-      expect(first(s).content.text, 'ab bold cd');
+      expect(displayOf(s).text, 'ab bold cd');
       expect(first(s).content.marks, hasLength(1));
 
-      // 物化态起手:shift 扩选期间字面保持(真实文本,端点真实坐标),
-      // collapse 到区间外才折叠
+      // 展开态起手:shift 扩选期间源缓冲保持(Endpoints 为真实源坐标),
+      // collapse 到区间外则视觉折叠
       final s2 = makeState(midMark());
-      caretAt(s2, 5); // 物化,caret 7
+      caretAt(s2, 5); // 源缓冲 'ab **bold** cd',caret 7
       s2.moveCaretHorizontal(1, extend: true);
-      expect(first(s2).content.text, 'ab **bold** cd', reason: '扩选不折');
+      expect(displayOf(s2).text, 'ab **bold** cd', reason: '扩选保持源缓冲');
       expect(s2.selection!.extent.offset, 8);
-      caretAt(s2, 13); // collapse 到区外(字面坐标)
+      caretAt(s2, 13); // collapse 到区外(源坐标)
+      expect(isRevealed(s2), isFalse);
       expect(first(s2).content.text, 'ab bold cd');
       expect(first(s2).content.marks.single.kind, MarkKind.strong);
     });
@@ -807,15 +857,19 @@ void main() {
         .text
         .toPlainText();
 
-    testWidgets('可物化 mark:光标进出时字面出现/消失(物化非投影)',
-        (tester) async {
-      // ir 下光标在 offset 2 → 物化,渲染文本 = 模型文本 = 真实字面
+    testWidgets('可展开 mark:光标进出时定界符显隐且 L1 零改写', (tester) async {
+      // 混合路线 B'：活跃源缓冲为 '**bold** tail'，渲染随光标进出显隐，L1 始终保持 'bold tail'
       final state = await pumpEditor(tester, content: strongContent());
+      final revBefore = state.docRevision;
       expect(paragraphText(tester), '**bold** tail');
-      expect((state.blocks.first as TextBlock).content.text, '**bold** tail',
-          reason: '字面在模型里(物化),不是渲染投影');
+      expect((state.blocks.first as TextBlock).content.text, 'bold tail',
+          reason: 'L1 权威块保持折叠不改写');
+      expect(
+        state.displayBlockFor(state.blocks.first as TextBlock).content.text,
+        '**bold** tail',
+      );
 
-      // 光标移出字面对区间 → 折叠
+      // 光标移出字面对区间（源坐标 10） → 视觉隐藏定界符
       state.updateSelection(
         const EditorSelection.collapsed(
           EditorPosition(blockId: 'e_0', offset: 10),
@@ -825,43 +879,43 @@ void main() {
       expect(paragraphText(tester), 'bold tail');
       expect((state.blocks.first as TextBlock).content.marks, hasLength(1));
 
-      // 回到 mark 边界(offset 4 = mark.end,闭区间)→ 重新物化
-      state.updateSelection(
-        const EditorSelection.collapsed(
-          EditorPosition(blockId: 'e_0', offset: 4),
-        ),
-      );
-      await tester.pump();
-      expect(paragraphText(tester), '**bold** tail');
-    });
-
-    testWidgets('inlineCode:投影显形出现/消失,range 立即折叠',
-        (tester) async {
-      final state = await pumpEditor(
-        tester,
-        content: codeContent(),
-        caretOffset: 4,
-      );
-      // NBSP 粘性内边距(codePad)恒在;显形加反引号
-      expect(paragraphText(tester), 'a `\u{00A0}code\u{00A0}` b');
-      expect((state.blocks.first as TextBlock).content.text, 'a code b',
-          reason: '投影零模型泄漏');
-
-      // 光标移出 → 显形消失(NBSP pad 保留)
+      // 回到 mark 闭区间边界（源坐标 8）→ 重新显形定界符
       state.updateSelection(
         const EditorSelection.collapsed(
           EditorPosition(blockId: 'e_0', offset: 8),
         ),
       );
       await tester.pump();
+      expect(paragraphText(tester), '**bold** tail');
+      expect(state.docRevision, revBefore, reason: '纯移光标全程零递增 docRevision');
+    });
+
+    testWidgets('inlineCode:源缓冲展开态显隐,移出后零宽隐藏,从折叠态进 range 保持折叠',
+        (tester) async {
+      final state = await pumpEditor(
+        tester,
+        content: codeContent(),
+        caretOffset: 4,
+      );
+      // 混合路线 B' 下 inlineCode 展开为可编辑反引号 + 内联代码胶囊，L1 零改写
+      expect(paragraphText(tester), 'a `\u{00A0}code\u{00A0}` b');
+      expect((state.blocks.first as TextBlock).content.text, 'a code b',
+          reason: 'L1 权威块保持折叠');
+
+      // 光标移出（源坐标 10: 末尾） → 反引号隐为 HiddenSyntaxRun(0px)
+      state.updateSelection(
+        const EditorSelection.collapsed(
+          EditorPosition(blockId: 'e_0', offset: 10),
+        ),
+      );
+      await tester.pump();
       expect(paragraphText(tester), 'a \u{00A0}code\u{00A0} b');
 
-      // range 选区 → 不显形(Vditor 语义:显形只跟随 collapsed 光标,
-      // 选择过程不显示格式符 —— 高亮不框进定界符,选择全程布局稳定)
+      // 折叠态下发起 range 选区 → 保持折叠不暴露反引号
       state.updateSelection(
         const EditorSelection(
           base: EditorPosition(blockId: 'e_0', offset: 3),
-          extent: EditorPosition(blockId: 'e_0', offset: 5),
+          extent: EditorPosition(blockId: 'e_0', offset: 7),
         ),
       );
       await tester.pump();
@@ -957,8 +1011,7 @@ void main() {
       expect(paragraphText(tester), 'bold tail');
     });
 
-    testWidgets('composing 期间不显形(IME 预编辑不受扰,inlineCode 投影)',
-        (tester) async {
+    testWidgets('composing 期间冻结展开集不断流（不闪屏折叠）', (tester) async {
       final state = await pumpEditor(
         tester,
         content: codeContent(),
@@ -966,17 +1019,18 @@ void main() {
       );
       expect(paragraphText(tester), 'a `\u{00A0}code\u{00A0}` b');
 
-      state.updateComposing(const TextRange(start: 0, end: 2));
+      // 进入 composing 后冻结当前展开集，避免预编辑期间突然折叠导致光标与组词断流
+      state.updateComposing(const TextRange(start: 3, end: 5));
       await tester.pump();
-      expect(paragraphText(tester), 'a \u{00A0}code\u{00A0} b');
+      expect(paragraphText(tester), 'a `\u{00A0}code\u{00A0}` b');
 
       state.updateComposing(TextRange.empty);
       await tester.pump();
       expect(paragraphText(tester), 'a `\u{00A0}code\u{00A0}` b');
     });
 
-    testWidgets('IME 窗口喂的文本 = content.text 原文(投影定界符不混入)',
-        (tester) async {
+    testWidgets('IME 窗口喂的文本与当前编辑坐标系对齐且零渲染 pad 混入', (tester) async {
+      // 1. IR 活跃块：IME 始终读写恒定源缓冲文本（不含 NBSP codePad）
       final state = await pumpEditor(
         tester,
         content: codeContent(),
@@ -984,8 +1038,6 @@ void main() {
       );
       expect(paragraphText(tester), 'a `\u{00A0}code\u{00A0}` b');
 
-      // 捕获最后一次 setEditingState:平台侧文本 = pad + 原文,零投影
-      // 定界符/零 NBSP pad
       TextEditingValue? sent;
       for (final call in tester.testTextInput.log) {
         if (call.method == 'TextInput.setEditingState') {
@@ -996,8 +1048,29 @@ void main() {
       }
       expect(sent, isNotNull);
       final tb = state.blocks.first as TextBlock;
-      expect(sent!.text.contains('`'), isFalse);
-      expect(sent.text, ' ${tb.content.text}'); // 段首 pad + 原文
+      expect(sent!.text.contains('\u{00A0}'), isFalse,
+          reason: 'NBSP codePad 不得混入 IME');
+      expect(sent.text, ' ${state.displayBlockFor(tb).content.text}');
+
+      // 2. WYSIWYG 模式：IME 喂 L1 原文（零反引号零 NBSP）
+      tester.testTextInput.log.clear();
+      final wState = await pumpEditor(
+        tester,
+        content: codeContent(),
+        mode: EditorMode.wysiwyg,
+        caretOffset: 4,
+      );
+      TextEditingValue? wSent;
+      for (final call in tester.testTextInput.log) {
+        if (call.method == 'TextInput.setEditingState') {
+          wSent = TextEditingValue.fromJSON(
+            (call.arguments as Map).cast<String, dynamic>(),
+          );
+        }
+      }
+      expect(wSent, isNotNull);
+      expect(wSent!.text.contains('`'), isFalse);
+      expect(wSent.text, ' ${(wState.blocks.first as TextBlock).content.text}');
     });
   });
 }

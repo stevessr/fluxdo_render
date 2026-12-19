@@ -26,6 +26,7 @@ class CollapsedHandleController {
     this.onDragStart,
     this.onDragMove,
     this.onDragEnd,
+    this.onDragCancel,
   });
 
   final BuildContext context;
@@ -40,6 +41,9 @@ class CollapsedHandleController {
   final ValueChanged<Offset>? onDragMove;
 
   final VoidCallback? onDragEnd;
+
+  /// 拖动进行中被 [hide] 中断时的轻量取消回调（不弹动作条、不依赖宿主挂载上下文）。
+  final VoidCallback? onDragCancel;
 
   /// 平台是否存在 collapsed 手柄形态(iOS 系统无:绘制即空盒)。
   static bool platformHasHandle(BuildContext context) =>
@@ -56,16 +60,19 @@ class CollapsedHandleController {
 
   /// 显示 / 刷新位置。[caretGlobal] = 编辑光标全局矩形(高 = 行高)。
   void show(Rect caretGlobal) {
+    if (!context.mounted) return;
     _caretGlobal = caretGlobal;
     _yComp = 0;
-    if (_entry != null) {
-      _entry!.markNeedsBuild();
+    final existing = _entry;
+    if (existing != null) {
+      existing.markNeedsBuild();
       return;
     }
     final overlay = Overlay.maybeOf(context);
     if (overlay == null) return;
-    _entry = OverlayEntry(builder: _build);
-    overlay.insert(_entry!);
+    final entry = OverlayEntry(builder: _build);
+    _entry = entry;
+    overlay.insert(entry);
   }
 
   /// 滚动跟随:光标几何滞后一帧,先按本帧 scroll delta 平移(双手柄
@@ -76,12 +83,21 @@ class CollapsedHandleController {
   }
 
   void hide() {
-    _entry?.remove();
+    final wasDragging = _dragging;
+    final entry = _entry;
     _entry = null;
     _dragging = false;
+    if (entry != null) {
+      entry.remove();
+      entry.dispose();
+    }
+    if (wasDragging) {
+      onDragCancel?.call();
+    }
   }
 
   Widget _build(BuildContext ctx) {
+    if (_entry == null || !context.mounted) return const SizedBox.shrink();
     // iOS 已在创建前由 platformHasHandle 挡掉;这里恒为 material 水滴。
     final controls = materialTextSelectionControls;
     const type = TextSelectionHandleType.collapsed;
@@ -91,7 +107,7 @@ class CollapsedHandleController {
 
     // overlay 局部坐标(overlay 通常铺满屏 → 全局即局部)。
     final overlayBox =
-        Overlay.of(context).context.findRenderObject() as RenderBox?;
+        Overlay.maybeOf(ctx)?.context.findRenderObject() as RenderBox?;
     final anchorGlobal = _caretGlobal.bottomCenter;
     final local = overlayBox == null
         ? anchorGlobal
@@ -135,6 +151,7 @@ class CollapsedHandleController {
   }
 
   void _onPanStart() {
+    if (_entry == null || !context.mounted) return;
     _dragging = true;
     // 拖拽点 = 光标底部中点锚(非手指位置):手指按在手柄图形上、低于
     // 文本行一整行,直接用手指坐标命中会落到下一行(双手柄同款补偿)。
@@ -145,7 +162,7 @@ class CollapsedHandleController {
   }
 
   void _onPanUpdate(Offset delta) {
-    if (!_dragging) return;
+    if (!_dragging || _entry == null || !context.mounted) return;
     _dragPosition += delta;
     onDragMove?.call(_dragPosition);
   }
@@ -153,6 +170,7 @@ class CollapsedHandleController {
   void _onPanEnd() {
     if (!_dragging) return;
     _dragging = false;
+    if (!context.mounted) return;
     onDragEnd?.call();
   }
 }

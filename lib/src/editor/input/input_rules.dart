@@ -58,35 +58,73 @@ InputRuleOutcome tryApplyInputRules(
   }
   final block = state.textBlockById(blockId);
   if (block == null) return InputRuleOutcome.none;
+  // IR 活跃块的光标位于源缓冲坐标系；规则层基于 L1 权威块判定，需先折算回 L1 坐标。
+  final caret = (state.isIrActiveBlock(blockId)
+          ? state.toFoldedPosition(sel.extent).offset
+          : sel.extent.offset)
+      .clamp(0, block.content.length);
 
+  if (typedChar == ']' &&
+      state.onFootnoteInput != null &&
+      _tryFootnote(state, state.displayBlockFor(block), sel.extent.offset)) {
+    return InputRuleOutcome.applied;
+  }
+  if (state.checklistInputEnabled) {
+    if ((typedChar == '(' || typedChar == '[') &&
+        state.restoreChecklistLinkLabel()) {
+      return InputRuleOutcome.applied;
+    }
+    if ((typedChar == ']' || typedChar == ' ') &&
+        _tryChecklist(state, block, caret)) {
+      return InputRuleOutcome.applied;
+    }
+  }
   if (typedChar == ' ') {
-    return _tryBlockRules(state, block, sel.extent.offset);
+    final blockRes = _tryBlockRules(state, block, caret);
+    if (blockRes != InputRuleOutcome.none) return blockRes;
+    if (caret > 0 && state.applyAutoLinkifyBeforeOffset(block.id, caret - 1)) {
+      return InputRuleOutcome.applied;
+    }
+    return InputRuleOutcome.none;
+  }
+
+  if (typedChar == '\n') {
+    if (caret > 0 && state.applyAutoLinkifyBeforeOffset(block.id, caret - 1)) {
+      return InputRuleOutcome.applied;
+    }
+    return InputRuleOutcome.none;
   }
 
   // ir(即时渲染):**行内**规则整体关闭 —— 折叠时机统一为「光标移出
   // 字面区」(spin 收口负责),打字过程保持字面显示(带语法着色),
   // 打完闭定界符不立即收符号。块级规则(`# `/`- `/callout,上方)与
-  // 图片/链接(`)` 触发,产物是原子/带 href 的结构,字面态没有对应
-  // 渲染)保留立即转换。wysiwyg 维持全部规则即打即渲染。
+  // 图片/链接(`)` 与 `<url>` 的 `>` 触发,产物是原子/带 href 的结构,
+  // 字面态没有对应渲染)保留立即转换。wysiwyg 维持全部规则即打即渲染。
   if (state.mode == EditorMode.ir) {
     if (typedChar == ')') {
-      return _tryImageOrLinkRule(state, block, sel.extent.offset);
+      return _tryImageOrLinkRule(state, block, caret);
+    }
+    if (typedChar == '>') {
+      return _tryAngleAutolinkRule(state, block, caret);
     }
     return InputRuleOutcome.none;
   }
 
   if (typedChar == ')') {
-    return _tryImageOrLinkRule(state, block, sel.extent.offset);
-  }
-  if (typedChar == '*' || typedChar == '`' || typedChar == '~' || typedChar == '_') {
+    final res = _tryImageOrLinkRule(state, block, sel.extent.offset);
+    if (res != InputRuleOutcome.none) return res;
+  } else if (typedChar == '*' ||
+      typedChar == '`' ||
+      typedChar == '~' ||
+      typedChar == '_') {
     final tail = _tryInlineRules(state, block, sel.extent.offset);
     if (tail != InputRuleOutcome.none) return tail;
     // 收尾定界符先打、开定界符后补的场景(`诚邀你测试~~` 打完再回行首
     // 补 `~~`)：此时光标停在**开**定界符之后,上面的 `$` 锚定规则看的是
     // 光标左边,永远命中不了。
-    return _tryOpenDelimRules(state, block, sel.extent.offset);
-  }
-  if (typedChar == ']') {
+    final open = _tryOpenDelimRules(state, block, sel.extent.offset);
+    if (open != InputRuleOutcome.none) return open;
+  } else if (typedChar == ']') {
     var tail = _tryBbcodeAttrRules(state, block, sel.extent.offset);
     if (tail != InputRuleOutcome.none) return tail;
     // 先打闭标记、光标挪回来补开标记(`x[size=150]` 场景),同
@@ -96,32 +134,89 @@ InputRuleOutcome tryApplyInputRules(
     // 无 attr 的 BBCode 标记([u]/[spoiler]):同上,先试收尾再试补开标记。
     tail = _tryBbcodeMarkRules(state, block, sel.extent.offset);
     if (tail != InputRuleOutcome.none) return tail;
-    return _tryBbcodeMarkOpenRules(state, block, sel.extent.offset);
-  }
-  if (typedChar == '>') {
-    // HTML 样式标签(`<small>`/`<big>`/`<mark>`/`<sup>`/`<sub>`/`<kbd>`),
-    // 同 BBCode 无 attr 版三种顺序全支持。
+    tail = _tryBbcodeMarkOpenRules(state, block, sel.extent.offset);
+    if (tail != InputRuleOutcome.none) return tail;
+  } else if (typedChar == '>') {
+    // HTML 样式标签(`<small>`/`<big>`/`<mark>`/`<sup>`/`<sub>`/`<kbd>`)与
+    // 尖括号自动链接(`<https://...>` / `<user@example.com>`)。
     var tail = _tryHtmlMarkRules(state, block, sel.extent.offset);
     if (tail != InputRuleOutcome.none) return tail;
-    return _tryHtmlMarkOpenRules(state, block, sel.extent.offset);
+    tail = _tryHtmlMarkOpenRules(state, block, sel.extent.offset);
+    if (tail != InputRuleOutcome.none) return tail;
+    tail = _tryAngleAutolinkRule(state, block, sel.extent.offset);
+    if (tail != InputRuleOutcome.none) return tail;
   }
-  // 光标后紧跟闭定界符:先打好 `****` 再回中间填内容的场景(收尾定
-  // 界符不是最后敲的,上面的 $ 锚定规则永远不会命中)—— 把光标后的
-  // 闭定界符拼上再匹配,补齐"实时渲染"预期。
+  // 光标后紧跟闭定界符:先打好空对再回中间填内容的场景。
+  // 上方触发字符未命中外层规则时顺流落入这里，避免在 `**|**`/`[u]|[/u]`
+  // 内敲入 `]`/`>`/`*` 等符号时被早退吞掉。
   final pairTail = _tryInsidePairRules(state, block, sel.extent.offset);
   if (pairTail != InputRuleOutcome.none) return pairTail;
-  // 同理,BBCode 版:先打好 `[size=150][/size]`(内容留空)再回中间敲
-  // 内容 —— 每敲一个字都要重判,因为敲的字符本身不是触发字符(不是
-  // `]`),前面几条规则的字符白名单派发不到这里。
   final bbTail = _tryBbcodeInsidePairRules(state, block, sel.extent.offset);
   if (bbTail != InputRuleOutcome.none) return bbTail;
-  // 同理,HTML 标签版。
   return _tryHtmlInsidePairRules(state, block, sel.extent.offset);
 }
 
 // ---------------------------------------------------------------------
 // 块级规则(行首标记 + 空格)
 // ---------------------------------------------------------------------
+
+// 已经折叠的链接或样式在重建时由语义层处理。
+final _footnoteEnd = RegExp(r'\^\[([^\[\]\n]*)\]$|\[\^\d+\]$');
+
+bool _tryFootnote(EditorState state, TextBlock block, int caret) {
+  final content = block.content;
+  if (caret < 3 || caret > content.length || content.text[caret - 1] != ']') {
+    return false;
+  }
+  final before = content.text.substring(0, caret);
+  final match = _footnoteEnd.firstMatch(before);
+  if (match == null || (match.start > 0 && before[match.start - 1] == r'\')) {
+    return false;
+  }
+  if (!_canApplyInlineMatch(content, match.start, caret,
+      openLen: 2, closeLen: 1, isCodeRule: false)) {
+    return false;
+  }
+  final lineStart = before.lastIndexOf('\n') + 1;
+  if (RegExp(r'`+').allMatches(before, lineStart).length.isOdd) return false;
+  return state.onFootnoteInput!(
+    EditorSelection(
+      base: EditorPosition(blockId: block.id, offset: match.start),
+      extent: EditorPosition(blockId: block.id, offset: caret),
+    ),
+    match[1]?.trim().isEmpty ?? true,
+  );
+}
+
+// 闭括号立即生效，同时兼容输入法一次提交标记和空格。
+final _checkRe = RegExp(r'(^|\s)\[([ xX]?)\]$');
+
+bool _tryChecklist(EditorState state, TextBlock block, int caret) {
+  final content = block.content;
+  final end = caret > 0 && content.text[caret - 1] == ' ' ? caret - 1 : caret;
+  if (end < 2 || content.text[end - 1] != ']') return false;
+  if (content.text.startsWith('(', end) || content.text.startsWith('[', end)) {
+    return false;
+  }
+  final before = content.text.substring(0, end);
+  final match = _checkRe.firstMatch(before);
+  if (match == null) return false;
+  final start = match.start + match[1]!.length;
+  // 已有样式或尚未输入闭符的代码内不转换。
+  if (content.marks.any((m) => m.start < end && m.end > start)) {
+    return false;
+  }
+  final lineStart = before.lastIndexOf('\n') + 1;
+  if (RegExp(r'`+').allMatches(before, lineStart).length.isOdd) return false;
+  state.applyChecklistInputRule(
+    block.id,
+    start: start,
+    end: end,
+    checked: match[2] == 'x' || match[2] == 'X',
+    permanent: match[2] == 'X',
+  );
+  return true;
+}
 
 final _headingRe = RegExp(r'^(#{1,6}) $');
 final _bulletRe = RegExp(r'^[-*] $');
@@ -164,6 +259,7 @@ InputRuleOutcome _tryBlockRules(
       markerLength: markerLength,
       lineStart: lineStart,
       transform: (b) => b, // 类型不变,仅清标记;岛由视图层插
+      recordInputRuleUndo: false,
     );
     return InputRuleOutcome.hrRequest;
   }
@@ -178,6 +274,7 @@ InputRuleOutcome _tryBlockRules(
       markerLength: markerLength,
       lineStart: lineStart,
       transform: (b) => b, // 类型不变,仅清标记;岛由视图层经 cook 插
+      recordInputRuleUndo: false,
     );
     return InputRuleOutcome.calloutRequest;
   }
@@ -246,12 +343,77 @@ InputRuleOutcome _tryBlockRules(
 /// 定界符表:见 inline_pair_defs.dart([kInlineRules],与 ir spin 共享
 /// 单一真相)。
 
+final RegExp _unicodeWordCharRe = RegExp(r'[\p{L}\p{N}_]', unicode: true);
+
+/// 判断 [text] 在 [offset] 之前的完整 Unicode 码点是否属于词字符（`[\p{L}\p{N}_]`）。
+bool _isWordCharBefore(String text, int offset) {
+  if (offset <= 0 || offset > text.length) return false;
+  var start = offset - 1;
+  final cu = text.codeUnitAt(start);
+  if (cu >= 0xDC00 && cu <= 0xDFFF && start > 0) {
+    final hi = text.codeUnitAt(start - 1);
+    if (hi >= 0xD800 && hi <= 0xDBFF) start--;
+  }
+  return _unicodeWordCharRe.hasMatch(text.substring(start, offset));
+}
+
+/// 判断 [text] 在 [offset] 处的完整 Unicode 码点是否属于词字符（`[\p{L}\p{N}_]`）。
+bool _isWordCharAt(String text, int offset) {
+  if (offset < 0 || offset >= text.length) return false;
+  var end = offset + 1;
+  final cu = text.codeUnitAt(offset);
+  if (cu >= 0xD800 && cu <= 0xDBFF && end < text.length) {
+    final lo = text.codeUnitAt(end);
+    if (lo >= 0xDC00 && lo <= 0xDFFF) end++;
+  }
+  return _unicodeWordCharRe.hasMatch(text.substring(offset, end));
+}
+
+/// 统一检查行内匹配是否受反引号字面或 `inlineCode` 样式保护。
+///
+/// 1. 非代码规则紧贴前导字面反引号（如 `` `*x*` ``）时拒绝触发；
+/// 2. 开/闭定界符区间与已有 `MarkKind.inlineCode` 重叠时拒绝触发；
+///    允许外层样式包裹内部完整 `inlineCode`（如 `**`code`**`）。
+bool _canApplyInlineMatch(
+  EditableTextContent content,
+  int matchStart,
+  int matchEnd, {
+  required int openLen,
+  required int closeLen,
+  required bool isCodeRule,
+}) {
+  if (matchStart < 0 ||
+      matchEnd > content.length ||
+      matchStart >= matchEnd ||
+      openLen <= 0 ||
+      closeLen <= 0 ||
+      matchStart + openLen > matchEnd - closeLen) {
+    return false;
+  }
+  if (!isCodeRule && matchStart > 0 && content.text[matchStart - 1] == '`') {
+    return false;
+  }
+  bool overlapsInlineCode(int s, int e) {
+    if (s >= e) return false;
+    for (final m in content.marks) {
+      if (m.kind == MarkKind.inlineCode && m.start < e && m.end > s) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (overlapsInlineCode(matchStart, matchStart + openLen)) return false;
+  if (overlapsInlineCode(matchEnd - closeLen, matchEnd)) return false;
+  return true;
+}
+
 InputRuleOutcome _tryInlineRules(
   EditorState state,
   TextBlock block,
   int caret,
 ) {
-  final before = block.content.text.substring(0, caret);
+  final text = block.content.text;
+  final before = text.substring(0, caret);
   // 光标处于 inlineCode mark 内:字面量区,不触发
   if (block.content.marksAt(caret).contains(MarkKind.inlineCode)) {
     return InputRuleOutcome.none;
@@ -266,6 +428,18 @@ InputRuleOutcome _tryInlineRules(
     // 区间内含原子:FFFC 参与正则会当普通字符 —— 允许(emoji 可加粗),
     // 但含 '\n' 不允许(跨软换行不成对)。
     if (contentText.contains('\n')) continue;
+    // `_`/`__` 右边界同样要求不紧贴 Unicode 字母/数字/下划线
+    if (delim.startsWith('_') && _isWordCharAt(text, caret)) continue;
+    if (!_canApplyInlineMatch(
+      block.content,
+      matchStart,
+      caret,
+      openLen: delim.length,
+      closeLen: delim.length,
+      isCodeRule: kind == MarkKind.inlineCode,
+    )) {
+      continue;
+    }
 
     state.sealHistory();
     state.applyInlineInputRule(
@@ -274,6 +448,7 @@ InputRuleOutcome _tryInlineRules(
       delimLength: delim.length,
       contentLength: contentText.length,
       kind: kind,
+      exitMarkAtEnd: kind != MarkKind.inlineCode,
     );
     return InputRuleOutcome.applied;
   }
@@ -305,6 +480,16 @@ InputRuleOutcome _tryBbcodeAttrRules(
     final openTag = m.group(0)!.substring(
         0, m.group(0)!.length - contentText.length - closeTag.length);
     final matchStart = m.start;
+    if (!_canApplyInlineMatch(
+      block.content,
+      matchStart,
+      caret,
+      openLen: openTag.length,
+      closeLen: closeTag.length,
+      isCodeRule: false,
+    )) {
+      continue;
+    }
 
     state.sealHistory();
     state.applyInlineInputRule(
@@ -315,6 +500,7 @@ InputRuleOutcome _tryBbcodeAttrRules(
       contentLength: contentText.length,
       kind: kind,
       attr: attr,
+      exitMarkAtEnd: true,
     );
     return InputRuleOutcome.applied;
   }
@@ -351,6 +537,17 @@ InputRuleOutcome _tryBbcodeOpenRules(
     if (contentText.contains('[') ||
         contentText.startsWith(' ') ||
         contentText.endsWith(' ')) {
+      continue;
+    }
+    final matchEnd = caret + closeAt + closeTag.length;
+    if (!_canApplyInlineMatch(
+      block.content,
+      openStart,
+      matchEnd,
+      openLen: openTag.length,
+      closeLen: closeTag.length,
+      isCodeRule: false,
+    )) {
       continue;
     }
 
@@ -397,6 +594,16 @@ InputRuleOutcome _tryBbcodeMarkRules(
         contentText.endsWith(' ')) {
       continue;
     }
+    if (!_canApplyInlineMatch(
+      block.content,
+      openAt,
+      caret,
+      openLen: openTag.length,
+      closeLen: closeTag.length,
+      isCodeRule: false,
+    )) {
+      continue;
+    }
 
     state.sealHistory();
     state.applyInlineInputRule(
@@ -406,6 +613,7 @@ InputRuleOutcome _tryBbcodeMarkRules(
       openLength: openTag.length,
       contentLength: contentText.length,
       kind: kind,
+      exitMarkAtEnd: true,
     );
     return InputRuleOutcome.applied;
   }
@@ -439,6 +647,17 @@ InputRuleOutcome _tryBbcodeMarkOpenRules(
         contentText.endsWith(' ')) {
       continue;
     }
+    final matchEnd = caret + closeAt + closeTag.length;
+    if (!_canApplyInlineMatch(
+      block.content,
+      openStart,
+      matchEnd,
+      openLen: openTag.length,
+      closeLen: closeTag.length,
+      isCodeRule: false,
+    )) {
+      continue;
+    }
 
     state.sealHistory();
     state.applyInlineInputRule(
@@ -458,10 +677,6 @@ InputRuleOutcome _tryBbcodeMarkOpenRules(
 /// 光标后紧跟 BBCode 闭标记的"填内容"匹配:`[size=150]|[/size]` 这种
 /// 先打好整对空标记、再回中间敲内容的写法。同 [_tryInsidePairRules],
 /// 但要覆盖 attr 版(size/color/bgcolor)和无 attr 版(u/spoiler)。
-///
-/// 每敲一个内容字符都要重判 —— 敲的字符本身不是 `]`,派发不到前面
-/// 那几条收尾规则,只能靠这条兜底(挂在 [tryApplyInputRules] 末尾,
-/// 对所有非特殊字符都会跑一次)。
 InputRuleOutcome _tryBbcodeInsidePairRules(
   EditorState state,
   TextBlock block,
@@ -474,9 +689,6 @@ InputRuleOutcome _tryBbcodeInsidePairRules(
   }
   final before = text.substring(0, caret);
 
-  // attr 版:size/color/bgcolor。[kBbcodeOpenRules] 是 `$` 锚定的(给
-  // "刚打完开标记,光标就在后面"那条规则用),这里要在 `before` 中间
-  // 找,不能锚在串尾 —— 用不锚定的版本,取离光标最近(最后)的一个。
   for (final (openRe, kind, closeTag) in kBbcodeOpenPatterns) {
     if (!text.startsWith(closeTag, caret)) continue;
     final matches = openRe.allMatches(before);
@@ -488,6 +700,17 @@ InputRuleOutcome _tryBbcodeInsidePairRules(
         contentText.contains('[') ||
         contentText.startsWith(' ') ||
         contentText.endsWith(' ')) {
+      continue;
+    }
+    final matchEnd = caret + closeTag.length;
+    if (!_canApplyInlineMatch(
+      block.content,
+      openM.start,
+      matchEnd,
+      openLen: openM.end - openM.start,
+      closeLen: closeTag.length,
+      isCodeRule: false,
+    )) {
       continue;
     }
 
@@ -515,6 +738,17 @@ InputRuleOutcome _tryBbcodeInsidePairRules(
         contentText.contains('[') ||
         contentText.startsWith(' ') ||
         contentText.endsWith(' ')) {
+      continue;
+    }
+    final matchEnd = caret + closeTag.length;
+    if (!_canApplyInlineMatch(
+      block.content,
+      openAt,
+      matchEnd,
+      openLen: openTag.length,
+      closeLen: closeTag.length,
+      isCodeRule: false,
+    )) {
       continue;
     }
 
@@ -558,6 +792,16 @@ InputRuleOutcome _tryHtmlMarkRules(
         contentText.endsWith(' ')) {
       continue;
     }
+    if (!_canApplyInlineMatch(
+      block.content,
+      openAt,
+      caret,
+      openLen: openTag.length,
+      closeLen: closeTag.length,
+      isCodeRule: false,
+    )) {
+      continue;
+    }
 
     state.sealHistory();
     state.applyInlineInputRule(
@@ -567,6 +811,7 @@ InputRuleOutcome _tryHtmlMarkRules(
       openLength: openTag.length,
       contentLength: contentText.length,
       kind: kind,
+      exitMarkAtEnd: true,
     );
     return InputRuleOutcome.applied;
   }
@@ -598,6 +843,17 @@ InputRuleOutcome _tryHtmlMarkOpenRules(
     if (contentText.contains('<') ||
         contentText.startsWith(' ') ||
         contentText.endsWith(' ')) {
+      continue;
+    }
+    final matchEnd = caret + closeAt + closeTag.length;
+    if (!_canApplyInlineMatch(
+      block.content,
+      openStart,
+      matchEnd,
+      openLen: openTag.length,
+      closeLen: closeTag.length,
+      isCodeRule: false,
+    )) {
       continue;
     }
 
@@ -642,6 +898,17 @@ InputRuleOutcome _tryHtmlInsidePairRules(
         contentText.endsWith(' ')) {
       continue;
     }
+    final matchEnd = caret + closeTag.length;
+    if (!_canApplyInlineMatch(
+      block.content,
+      openAt,
+      matchEnd,
+      openLen: openTag.length,
+      closeLen: closeTag.length,
+      isCodeRule: false,
+    )) {
+      continue;
+    }
 
     state.sealHistory();
     state.applyInlineInputRule(
@@ -658,13 +925,6 @@ InputRuleOutcome _tryHtmlInsidePairRules(
 }
 
 /// 补打**开**定界符触发:右边已经有配对的闭定界符。
-///
-/// `~~诚邀你测试~~` 这种"先打后半截、再回来补前半截"的写法,光标停在开
-/// 定界符之后,[_tryInlineRules] 的 `$` 锚定正则只看光标左边,一条都命中
-/// 不了 —— 表现为怎么打都不渲染。这里把光标**右边**到闭定界符的那段拼
-/// 回去,用同一批正则判定,规则集保持单一来源。
-///
-/// 闭定界符只在当前**行**内找(不跨软换行),跟其它规则同口径。
 InputRuleOutcome _tryOpenDelimRules(
   EditorState state,
   TextBlock block,
@@ -683,6 +943,8 @@ InputRuleOutcome _tryOpenDelimRules(
     if (!text.startsWith(delim, open)) continue;
     // 再往左不能还是同类定界字符(`***x**` 归属不明,不触发)
     if (open > 0 && text[open - 1] == delim[0]) continue;
+    // `_`/`__` 左边界禁止紧邻 Unicode 词字符
+    if (delim.startsWith('_') && _isWordCharBefore(text, open)) continue;
 
     final rest = text.substring(caret);
     final nl = rest.indexOf('\n');
@@ -692,6 +954,9 @@ InputRuleOutcome _tryOpenDelimRules(
     // 闭定界符后面不能还是同类定界字符
     final afterClose = closeAt + delim.length;
     if (afterClose < line.length && line[afterClose] == delim[0]) continue;
+    final matchEnd = caret + afterClose;
+    // `_`/`__` 右边界禁止紧邻 Unicode 词字符
+    if (delim.startsWith('_') && _isWordCharAt(text, matchEnd)) continue;
 
     final candidate = delim + line.substring(0, afterClose);
     final m = re.firstMatch(candidate);
@@ -701,6 +966,16 @@ InputRuleOutcome _tryOpenDelimRules(
     }
     final contentText = m.group(1)!;
     if (contentText.contains('\n')) continue;
+    if (!_canApplyInlineMatch(
+      block.content,
+      open,
+      matchEnd,
+      openLen: delim.length,
+      closeLen: delim.length,
+      isCodeRule: kind == MarkKind.inlineCode,
+    )) {
+      continue;
+    }
 
     state.sealHistory();
     state.applyInlineInputRule(
@@ -741,12 +1016,23 @@ InputRuleOutcome _tryInsidePairRules(
     // 闭定界符后不能还是同类定界字符(`**q***` 归属不明,不触发)。
     final after = caret + delim.length;
     if (after < text.length && text[after] == delim[0]) continue;
+    if (delim.startsWith('_') && _isWordCharAt(text, after)) continue;
     final m = re.firstMatch(before + delim);
     if (m == null) continue;
     final contentText = m.group(1)!;
     if (contentText.contains('\n')) continue;
     final matchStart = m.start + (m.group(0)!.length -
         (contentText.length + delim.length * 2));
+    if (!_canApplyInlineMatch(
+      block.content,
+      matchStart,
+      after,
+      openLen: delim.length,
+      closeLen: delim.length,
+      isCodeRule: kind == MarkKind.inlineCode,
+    )) {
+      continue;
+    }
 
     state.sealHistory();
     state.applyInlineInputRule(
@@ -761,8 +1047,49 @@ InputRuleOutcome _tryInsidePairRules(
   return InputRuleOutcome.none;
 }
 
-/// `![alt](src)` / `[文字](href)` 收尾 `)` 触发。图片变原子,链接变
-/// link mark(href 进 attr)。
+/// `<https://...>` / `<mailto:...>` / `<user@example.com>` 尖括号自动链接。
+InputRuleOutcome _tryAngleAutolinkRule(
+  EditorState state,
+  TextBlock block,
+  int caret,
+) {
+  final before = block.content.text.substring(0, caret);
+  if (block.content.marksAt(caret).contains(MarkKind.inlineCode)) {
+    return InputRuleOutcome.none;
+  }
+  final m = _angleAutolinkTailRe.firstMatch(before);
+  if (m == null) return InputRuleOutcome.none;
+  final raw = m.group(1)!;
+  if (raw.contains(kAtomChar)) return InputRuleOutcome.none;
+  if (!_canApplyInlineMatch(
+    block.content,
+    m.start,
+    caret,
+    openLen: 1,
+    closeLen: 1,
+    isCodeRule: false,
+  )) {
+    return InputRuleOutcome.none;
+  }
+  final lower = raw.toLowerCase();
+  final href = (lower.startsWith('http://') ||
+          lower.startsWith('https://') ||
+          lower.startsWith('mailto:'))
+      ? raw
+      : 'mailto:$raw';
+  state.sealHistory();
+  state.applyAngleAutolinkInputRule(
+    block.id,
+    start: m.start,
+    end: caret,
+    display: raw,
+    href: href,
+  );
+  return InputRuleOutcome.applied;
+}
+
+/// `![alt](src)` / `[文字](href)` / `[文字](href "title")` 收尾 `)` 触发。
+/// 图片变原子，无 title 链接变 link mark，带 title 链接经 `insertAtom` 转为 [LinkRun]。
 InputRuleOutcome _tryImageOrLinkRule(
   EditorState state,
   TextBlock block,
@@ -775,31 +1102,62 @@ InputRuleOutcome _tryImageOrLinkRule(
 
   final imgM = _imageTailRe.firstMatch(before);
   if (imgM != null) {
-    final img = parseImageMarkdown(imgM.group(0)!);
-    if (img != null) {
-      state.sealHistory();
-      state.applyImageInputRule(block.id,
-          start: imgM.start, end: caret, image: img);
-      return InputRuleOutcome.applied;
+    if (_canApplyInlineMatch(
+      block.content,
+      imgM.start,
+      caret,
+      openLen: 2,
+      closeLen: 1,
+      isCodeRule: false,
+    )) {
+      final img = parseImageMarkdown(imgM.group(0)!);
+      if (img != null) {
+        state.sealHistory();
+        state.applyImageInputRule(block.id,
+            start: imgM.start, end: caret, image: img);
+        return InputRuleOutcome.applied;
+      }
     }
   }
 
   final linkM = _linkTailRe.firstMatch(before);
   if (linkM != null) {
     final label = linkM.group(1)!;
+    final href = linkM.group(2)!;
+    final title = linkM.group(3);
+    final closeLen = caret - (linkM.start + 1 + label.length);
     // 标签里含原子(哨兵)不拆:`[![图](…)](href)` 这种嵌套交给 cook。
-    if (!label.contains(kAtomChar)) {
+    if (!label.contains(kAtomChar) &&
+        _canApplyInlineMatch(
+          block.content,
+          linkM.start,
+          caret,
+          openLen: 1,
+          closeLen: closeLen,
+          isCodeRule: false,
+        )) {
       state.sealHistory();
-      state.applyLinkInputRule(block.id,
-          start: linkM.start,
-          end: caret,
-          label: label,
-          href: linkM.group(2)!);
-      return InputRuleOutcome.applied;
+      final prevRev = state.docRevision;
+      state.applyLinkInputRule(
+        block.id,
+        start: linkM.start,
+        end: caret,
+        label: label,
+        href: href,
+        title: title,
+      );
+      if (state.docRevision != prevRev) {
+        return InputRuleOutcome.applied;
+      }
     }
   }
   return InputRuleOutcome.none;
 }
 
-final _imageTailRe = RegExp(r'!\[[^\]]*\]\([^)\s]*\)$');
-final _linkTailRe = RegExp(r'(?<!!)\[([^\]]+)\]\(([^)\s]*)\)$');
+final _imageTailRe = RegExp(r'!\[[^\]]*\]\([^)\s]+\)$');
+final _linkTailRe =
+    RegExp(r'(?<!!)\[([^\]]+)\]\(([^)\s]+)(?:\s+"([^"\n]*)")?\)$');
+final _angleAutolinkTailRe = RegExp(
+  r'<((?:https?://|mailto:)[^\s<>]+|[a-zA-Z0-9.!#$%&*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)>$',
+  caseSensitive: false,
+);

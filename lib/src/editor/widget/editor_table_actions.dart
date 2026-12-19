@@ -1,3 +1,5 @@
+import 'dart:ui' show TextAlign;
+
 import 'package:flutter/foundation.dart';
 
 /// 表格结构动作：宿主只展示命令，不复制表格数据或计算索引。
@@ -8,6 +10,9 @@ enum EditorTableAction {
   columnAfter,
   deleteRow,
   deleteColumn,
+  alignLeft,
+  alignCenter,
+  alignRight,
 }
 
 enum EditorTableActionResult { success, stale, unavailable, failed }
@@ -24,6 +29,7 @@ class EditorTableContext {
     required this.columnHasContent,
     required this.busy,
     required this.execute,
+    this.columnAlignment,
   });
   final String tableId;
   final (int, int) cell;
@@ -33,6 +39,7 @@ class EditorTableContext {
   final bool rowHasContent;
   final bool columnHasContent;
   final bool busy;
+  final TextAlign? columnAlignment;
   final Future<EditorTableActionResult> Function(EditorTableAction) execute;
 
   bool enabled(EditorTableAction action) =>

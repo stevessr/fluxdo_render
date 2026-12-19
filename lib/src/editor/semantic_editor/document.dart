@@ -131,6 +131,7 @@ const _containers = {
   'table_row',
   'table_cell',
   'image_grid',
+  'toc',
   'spoiler',
   'callout',
   'math_block',

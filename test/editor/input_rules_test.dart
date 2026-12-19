@@ -426,7 +426,7 @@ void main() {
       expect(type(s, 'Ctrl'), InputRuleOutcome.applied);
       final b = first(s);
       expect(b.content.text, 'Ctrl');
-      expect(b.content.marks.single.kind, MarkKind.monospaceStyle);
+      expect(b.content.marks.single.kind, MarkKind.kbd);
     });
   });
 

@@ -36,6 +36,36 @@ TextBlock tb(
 void main() {
   _bareUrlTests();
   group('行内 mark', () {
+    test('组合键导入和导出都保留每个按键的边界', () {
+      const keys = '<kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>.</kbd>';
+      final p = ParagraphParser().parse('<p>$keys</p>').single as ParagraphNode;
+      final content = EditableTextContent.fromInlines(p.inlines);
+      expect(content.text, 'CtrlShift.');
+      expect(content.marks.map((m) => m.kind), List.filled(3, MarkKind.kbd));
+      expect(docToMarkdown([TextBlock(id: 'keys', content: content)]), keys);
+    });
+
+    test('按键内部分文字加粗，写回时仍是一枚键', () {
+      const html = '<p><kbd><strong>Sh</strong>ift</kbd></p>';
+      final p = ParagraphParser().parse(html).single as ParagraphNode;
+      final content = EditableTextContent.fromInlines(p.inlines);
+      expect(
+        docToMarkdown([TextBlock(id: 'key', content: content)]),
+        '<kbd>**Sh**ift</kbd>',
+      );
+    });
+
+    test('改写组合键中的首键保留嵌套层级和其他键', () {
+      const keys = '<kbd><kbd>Ctrl</kbd> + <kbd>C</kbd></kbd>';
+      final p = ParagraphParser().parse('<p>$keys</p>').single as ParagraphNode;
+      final content = EditableTextContent.fromInlines(p.inlines);
+      final edited = content.replace(0, 4, 'Alt');
+      expect(
+        docToMarkdown([TextBlock(id: 'keys', content: edited)]),
+        keys.replaceFirst('Ctrl', 'Alt'),
+      );
+    });
+
     test('粗体/斜体/删除线/行内代码/下划线', () {
       expect(
         docToMarkdown([
@@ -311,9 +341,19 @@ void main() {
       );
     });
 
-    test('相邻双 spoiler(首开尾合不同 mark):同样补后缀', () {
-      // `[spoiler]吃[/spoiler][spoiler]喝[/spoiler]` 单行同样命中块规则
-      // (实测:整行被吞进一个 div),必须补
+    test('双 spoiler(首开尾合不同 mark):同样补后缀', () {
+      // `[spoiler]吃[/spoiler]和[spoiler]喝[/spoiler]` 首开尾合分属不同 mark，
+      // 单行同样命中块规则，必须补尾空格；严格相邻的双 spoiler 由构造器合并为单段后
+      // 同样补尾空格。
+      expect(
+        docToMarkdown([
+          tb('吃和喝', marks: const [
+            MarkSpan(start: 0, end: 1, kind: MarkKind.spoilerInline),
+            MarkSpan(start: 2, end: 3, kind: MarkKind.spoilerInline),
+          ])
+        ]),
+        '[spoiler]吃[/spoiler]和[spoiler]喝[/spoiler]  ',
+      );
       expect(
         docToMarkdown([
           tb('吃喝', marks: const [
@@ -321,7 +361,7 @@ void main() {
             MarkSpan(start: 1, end: 2, kind: MarkKind.spoilerInline),
           ])
         ]),
-        '[spoiler]吃[/spoiler][spoiler]喝[/spoiler]  ',
+        '[spoiler]吃喝[/spoiler]  ',
       );
     });
 
@@ -711,9 +751,10 @@ void main() {
         serializeIslandNode(const ParagraphNode(id: 'b', inlines: [
           StyledRun(kind: InlineStyleKind.superscript, children: [TextRun('2')]),
           StyledRun(kind: InlineStyleKind.mark, children: [TextRun('高亮')]),
-          StyledRun(kind: InlineStyleKind.monospace, children: [TextRun('K')]),
+          StyledRun(kind: InlineStyleKind.kbd, children: [TextRun('K')]),
+          StyledRun(kind: InlineStyleKind.monospace, children: [TextRun('s')]),
         ])),
-        '<sup>2</sup><mark>高亮</mark><kbd>K</kbd>',
+        '<sup>2</sup><mark>高亮</mark><kbd>K</kbd><samp>s</samp>',
       );
       expect(
         serializeIslandNode(const ParagraphNode(id: 'b', inlines: [

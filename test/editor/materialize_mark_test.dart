@@ -142,19 +142,25 @@ void main() {
         ),
         mode: EditorMode.ir,
       );
-      caretAt(s, 4); // 进入物化 '**bold**',caret 8(闭定界符后 = 外侧)
-      expect(first(s).content.text, '**bold**');
+      final revBefore = s.docRevision;
+      caretAt(s, 4); // 源缓冲展开 '**bold**',caret 8(闭定界符后 = 外侧)
+      expect(first(s).content.text, 'bold', reason: '纯移光标不改 L1');
+      expect(s.docRevision, revBefore);
+      expect(s.displayBlockFor(first(s)).content.text, '**bold**');
       expect(s.selection!.extent.offset, 8);
-      caretAt(s, 6); // 移到内容尾(闭区间守卫,字面保持)
+      caretAt(s, 6); // 移到内容尾(闭区间内源缓冲保持)
       s.backspace();
-      expect(first(s).content.text, '**bol**', reason: '删内容末字符');
+      expect(s.displayBlockFor(first(s)).content.text, '**bol**',
+          reason: '删内容末字符');
+      expect(first(s).content.text, 'bol', reason: 'L1 实时同步收缩');
       expect(s.selection!.extent.offset, 5);
-      // 字面占满整块:块内任何位置都在闭区间守卫内(贴边也算驻留,
-      // Vditor 同款)。失焦/移到别的块才折叠。
+      // 块内贴边仍保持源缓冲，失焦释放回到折叠展示态。
       caretAt(s, 7);
-      expect(first(s).content.text, '**bol**', reason: '贴边仍驻留');
+      expect(s.displayBlockFor(first(s)).content.text, '**bol**',
+          reason: '贴边仍驻留源缓冲');
       s.updateSelection(null); // 失焦收口
       expect(first(s).content.text, 'bol');
+      expect(s.displayBlockFor(first(s)).content.text, 'bol');
       expect(first(s).content.marks.single.end, 3);
     });
 
@@ -188,13 +194,16 @@ void main() {
         ),
         mode: EditorMode.ir,
       );
-      caretAt(s, 4); // 物化 'ab **bold** cd'
+      caretAt(s, 4); // 源缓冲展开 'ab **bold** cd'
       caretAt(s, 5); // 'ab **|bold** cd'
       s.backspace(); // 删掉一个开 `*`
-      expect(first(s).content.text, 'ab *bold** cd');
-      expect(first(s).content.marks, isEmpty);
-      // 移出 → *bold* 折成 em,残尾 `*` 留字面
-      caretAt(s, first(s).content.length);
+      expect(s.displayBlockFor(first(s)).content.text, 'ab *bold** cd');
+      expect(s.displayBlockFor(first(s)).content.marks, isEmpty);
+      // 实时同步折叠回 L1：*bold* 折成 em,残尾 `*` 留字面
+      expect(first(s).content.text, 'ab bold* cd');
+      expect(first(s).content.marks.single.kind, MarkKind.em, reason: '降级为斜体');
+      // 移出后展示态与 L1 均为 em + 残尾 `*`
+      caretAt(s, s.displayBlockFor(first(s)).content.length);
       final c = first(s).content;
       expect(c.text, 'ab bold* cd');
       expect(c.marks.single.kind, MarkKind.em, reason: '降级为斜体');
@@ -210,24 +219,28 @@ void main() {
         ),
         mode: EditorMode.ir,
       );
-      caretAt(s, 4); // 物化 '[text](https://x)',caret 17(`)` 后 = 外侧)
-      expect(first(s).content.text, '[text](https://x)');
+      caretAt(s, 4); // 源缓冲展开 '[text](https://x)',caret 17(`)` 后 = 外侧)
+      expect(first(s).content.text, 'text', reason: '纯进入不改 L1');
+      expect(s.displayBlockFor(first(s)).content.text, '[text](https://x)');
       expect(s.selection!.extent.offset, 17);
       caretAt(s, 5); // label 尾(`]` 前)
       s.backspace();
-      expect(first(s).content.text, '[tex](https://x)',
+      expect(s.displayBlockFor(first(s)).content.text, '[tex](https://x)',
           reason: '退格 = 删 label 末字符');
-      // 失焦收口 → 折叠成 link(tex)
+      expect(first(s).content.text, 'tex');
+      // 失焦收口 → 释放源缓冲，保持 link(tex)
       s.updateSelection(null);
       final c0 = first(s).content;
       expect(c0.text, 'tex');
       expect(c0.marks.single.kind, MarkKind.link);
-      // 再进入物化,尾 `)` 同样是真实字符,可直接删
+      // 再进入展开,尾 `)` 同样是真实字符,可直接删
       caretAt(s, 1);
-      expect(first(s).content.text, '[tex](https://x)');
-      s.updateSelection(EditorSelection.collapsed(EditorPosition(
-          blockId: 'e_0', offset: first(s).content.length - 1)));
-      s.deleteForward(); // 删 `)`
+      final disp = s.displayBlockFor(first(s)).content;
+      expect(disp.text, '[tex](https://x)');
+      s.updateSelection(EditorSelection.collapsed(
+          EditorPosition(blockId: 'e_0', offset: disp.length - 1)));
+      s.deleteForward(); // 删 `)` → 语法破坏，L1 同步退回纯文本
+      expect(s.displayBlockFor(first(s)).content.text, '[tex](https://x');
       expect(first(s).content.text, '[tex](https://x');
       expect(first(s).content.marks, isEmpty);
     });
@@ -258,19 +271,22 @@ void main() {
         ),
         mode: EditorMode.ir,
       );
-      caretAt(s, 4); // 物化 '**bold**' caret 6
+      caretAt(s, 4); // 源缓冲展开 '**bold**' caret 8
       caretAt(s, 7);
       s.backspace(); // '**bold*'
+      expect(s.displayBlockFor(first(s)).content.text, '**bold*');
       expect(first(s).content.text, '**bold*');
-      s.insertText('*'); // 补回 → '**bold**',光标驻留字面保持
-      expect(first(s).content.text, '**bold**');
-      expect(first(s).content.marks, isEmpty);
-      // input rules 兜底路径无事可做(spin 是超集)
+      s.insertText('*'); // 补回 → 源缓冲保持 '**bold**'，L1 同步折叠为 strong
+      expect(s.displayBlockFor(first(s)).content.text, '**bold**');
+      expect(s.displayBlockFor(first(s)).content.marks, isEmpty);
+      expect(first(s).content.text, 'bold');
+      expect(first(s).content.marks.single.kind, MarkKind.strong);
+      // input rules 兜底路径无事可做
       expect(
         tryApplyInputRules(s, 'e_0', typedChar: '*'),
         InputRuleOutcome.none,
       );
-      // 字面占满整块,块内任何位置都在闭区间守卫内 → 失焦收口折叠
+      // 失焦收口释放源缓冲
       s.updateSelection(null);
       expect(first(s).content.text, 'bold');
       expect(first(s).content.marks.single.kind, MarkKind.strong);
@@ -284,14 +300,16 @@ void main() {
         ),
         mode: EditorMode.ir,
       );
-      caretAt(s, 4); // 物化 '**bold**'
-      caretAt(s, 7); // 闭定界符中间(区间内,守卫保持)
+      caretAt(s, 4); // 源缓冲展开 '**bold**'
+      caretAt(s, 7); // 闭定界符中间
       s.backspace(); // '**bold*'
       caretAt(s, 2);
-      s.backspace(); // '*bold*',光标驻留不折
-      expect(first(s).content.text, '*bold*');
-      expect(first(s).content.marks, isEmpty);
-      // 字面占满整块 → 失焦收口折成 em
+      s.backspace(); // 源缓冲 '*bold*'，L1 实时同步折成 em
+      expect(s.displayBlockFor(first(s)).content.text, '*bold*');
+      expect(s.displayBlockFor(first(s)).content.marks, isEmpty);
+      expect(first(s).content.text, 'bold');
+      expect(first(s).content.marks.single.kind, MarkKind.em);
+      // 失焦收口释放源缓冲
       s.updateSelection(null);
       final c = first(s).content;
       expect(c.text, 'bold');
@@ -307,9 +325,12 @@ void main() {
       );
       caretAt(s, 4);
       s.deleteForward();
-      expect(first(s).content.text, '**bold**');
-      expect(first(s).content.marks, isEmpty, reason: '光标驻留不折');
-      s.updateSelection(null); // 字面占满整块,失焦收口
+      expect(s.displayBlockFor(first(s)).content.text, '**bold**');
+      expect(s.displayBlockFor(first(s)).content.marks, isEmpty,
+          reason: '光标驻留源缓冲保持展开');
+      expect(first(s).content.text, 'bold', reason: 'L1 同步折叠为 strong');
+      expect(first(s).content.marks.single.kind, MarkKind.strong);
+      s.updateSelection(null); // 失焦收口释放源缓冲
       final c = first(s).content;
       expect(c.text, 'bold');
       expect(c.marks.single.kind, MarkKind.strong);
@@ -326,9 +347,11 @@ void main() {
         extent: EditorPosition(blockId: 'e_0', offset: 8),
       ));
       s.deleteSelection();
-      expect(first(s).content.text, '**bold**');
-      expect(first(s).content.marks, isEmpty);
-      s.updateSelection(null); // 字面占满整块,失焦收口
+      expect(s.displayBlockFor(first(s)).content.text, '**bold**');
+      expect(s.displayBlockFor(first(s)).content.marks, isEmpty);
+      expect(first(s).content.text, 'bold');
+      expect(first(s).content.marks.single.kind, MarkKind.strong);
+      s.updateSelection(null); // 失焦收口释放源缓冲
       final c = first(s).content;
       expect(c.text, 'bold');
       expect(c.marks.single.kind, MarkKind.strong);
@@ -353,18 +376,18 @@ void main() {
         EditableTextContent(text: '**bold***'),
         mode: EditorMode.ir,
       );
-      // caretAt(9) 在 '**bold**' 区间外 → 收口先折叠(不进 undo)
+      final revBefore = s.docRevision;
+      // caretAt(9) 纯移光标零写库、不进 undo
       caretAt(s, 9);
-      expect(first(s).content.text, 'bold*');
-      expect(first(s).content.marks.single.kind, MarkKind.strong);
-      expect(s.canUndo, isFalse, reason: '收口折叠不进历史');
+      expect(s.docRevision, revBefore);
+      expect(s.canUndo, isFalse, reason: '纯移光标不进历史');
       s.sealHistory();
-      s.backspace(); // 删残尾 `*`(真实编辑,记历史)
+      s.backspace(); // 删残尾 `*`(真实编辑,记历史并折叠 strong)
       expect(first(s).content.text, 'bold');
       expect(first(s).content.marks.single.kind, MarkKind.strong);
       s.undo();
-      expect(first(s).content.text, 'bold*', reason: '回到删除前(折叠态)');
-      expect(first(s).content.marks.single.kind, MarkKind.strong);
+      expect(first(s).content.text, '**bold***', reason: '一步回到删除前原始块');
+      expect(s.exportMarkdown(), r'**bold**\*', reason: '导出折叠语义一致');
     });
   });
 }

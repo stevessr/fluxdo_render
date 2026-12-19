@@ -52,14 +52,15 @@ class SemanticTokenParser {
       final paragraph = frame.content.first;
       final runs = paragraph.content;
       final first = runs.firstOrNull;
-      final callout = first?.type == 'text'
+      final callout = first?.type == 'text' && first!.marks.isEmpty
           ? RegExp(
               r'^\[!([a-zA-Z]+)\]([+-])?(?:\s+(.*))?$',
-            ).firstMatch(first!.text!)
+            ).firstMatch(first.text!)
           : null;
       if (callout != null &&
           (runs.length == 1 ||
               runs[1].type == 'hard_break' && runs[1].attrs['soft'] == true)) {
+        final separated = runs.length == 1 && frame.content.length > 1;
         final node = schema.create(
           'callout',
           attrs: {
@@ -67,6 +68,7 @@ class SemanticTokenParser {
             'typeRaw': callout[1]!,
             'title': callout[3],
             'foldable': callout[2] == null ? null : callout[2] == '+',
+            if (separated) 'separated': true,
           },
           content: [
             if (runs.length <= 2 && frame.content.length == 1)
@@ -244,15 +246,37 @@ class SemanticTokenParser {
       if (type == 'wrap_open' ||
           type == 'wrap_close' ||
           type == 'bbcode_open' &&
-              t['tag'] == 'div' &&
+              (t['tag'] == 'div' || t['tag'] == 'span') &&
               (_attr(t, 'class') as String? ?? '')
                   .split(' ')
                   .contains('d-wrap') ||
-          type == 'bbcode_close' && t['tag'] == 'div' && _top.type == 'wrap') {
+          type == 'bbcode_close' &&
+              ((t['tag'] == 'div' && _top.type == 'wrap') ||
+                  (t['tag'] == 'span' &&
+                      _top.type == 'html_inline' &&
+                      _top.attrs['wrapInline'] == true))) {
+        final isInlineWrap = t['tag'] == 'span';
         if (type.endsWith('_open')) {
-          _open('wrap', _sourceAttrs(t));
+          final sourceAttrs = _sourceAttrs(t);
+          if (isInlineWrap) {
+            final htmlAttrs = <String, dynamic>{
+              for (final e in sourceAttrs.entries)
+                if (e.key != '_tokenMeta' && e.value is String) e.key: e.value,
+            };
+            _open('html_inline', {
+              ...sourceAttrs,
+              'tag': 'span',
+              'htmlAttrs': htmlAttrs,
+              'wrapInline': true,
+            });
+          } else {
+            _open('wrap', sourceAttrs);
+          }
         } else {
-          if (_top.type != 'wrap') {
+          final matched = isInlineWrap
+              ? _top.type == 'html_inline' && _top.attrs['wrapInline'] == true
+              : _top.type == 'wrap';
+          if (!matched) {
             throw SemanticCodecUnsupported('wrap 开闭不匹配');
           }
           _close();
@@ -260,15 +284,17 @@ class SemanticTokenParser {
         continue;
       }
       if (type == 'wrap_bbcode') {
-        if (t['nesting'] == 1 && _attr(t, 'class') != 'spoiler') {
-          throw SemanticCodecUnsupported('未知 wrap_bbcode');
-        }
         if (t['nesting'] == 1) {
-          _open('spoiler', _sourceAttrs(t));
-        } else if (t['nesting'] == -1 && _top.type == 'spoiler') {
+          final kind = _attr(t, 'class');
+          if (kind != 'spoiler' && kind != 'excerpt') {
+            throw SemanticCodecUnsupported('未知 wrap_bbcode');
+          }
+          _open(kind as String, _sourceAttrs(t));
+        } else if (t['nesting'] == -1 &&
+            (_top.type == 'spoiler' || _top.type == 'excerpt')) {
           _close();
         } else {
-          throw SemanticCodecUnsupported('spoiler 开闭不匹配');
+          throw SemanticCodecUnsupported('BBCode 容器开闭不匹配');
         }
         continue;
       }
@@ -284,19 +310,45 @@ class SemanticTokenParser {
           a['isOnlyEmoji'] = (a['class'] as String? ?? '').contains(
             'only-emoji',
           );
+          // 只保留分词器已识别的紧邻关系，编辑后还要核对前一个节点。
+          final previous = i > 0 ? tokens[i - 1] : null;
+          if (previous?['type'] == 'mention_close') {
+            a['joinedAfter'] = 'mention';
+          } else if (previous?['type'] == 'text') {
+            final before = previous['content'] as String? ?? '';
+            if (before.isNotEmpty && !isInlineBoundaryRune(before.runes.last)) {
+              a['joinedAfter'] = 'text';
+            }
+          }
         } else {
-          final match = RegExp(
-            r'^(.*)\|(\d+)x(\d+)(?:,\s*(\d+)%)?$',
+          final dimMatch = RegExp(
+            r'^(.*?)\|(\d+)x(\d+)(?:,\s*(\d+)%)?(?:\|([^|]+))?$',
           ).firstMatch(value);
-          a['alt'] = match?[1] ?? value;
-          if (match != null) {
-            a['origWidth'] = int.parse(match[2]!);
-            a['origHeight'] = int.parse(match[3]!);
-            if (match[4] != null) a['scale'] = int.parse(match[4]!);
-            final scale = match[4] == null ? 100 : int.parse(match[4]!);
+          String rawAlt;
+          if (dimMatch != null) {
+            rawAlt = dimMatch[1]!;
+            a['origWidth'] = int.parse(dimMatch[2]!);
+            a['origHeight'] = int.parse(dimMatch[3]!);
+            if (dimMatch[4] != null) a['scale'] = int.parse(dimMatch[4]!);
+            final scale = dimMatch[4] == null ? 100 : int.parse(dimMatch[4]!);
             a['width'] = (a['origWidth'] * scale / 100).floor();
             a['height'] = (a['origHeight'] * scale / 100).floor();
+            if (dimMatch[5] != null && dimMatch[5]!.isNotEmpty) {
+              a['extras'] = dimMatch[5]!;
+            }
+          } else {
+            final extraMatch = RegExp(
+              r'^(.*?)\|(thumbnail|video|audio)$',
+            ).firstMatch(value);
+            if (extraMatch != null &&
+                _hasEvenTrailingBackslashes(extraMatch[1]!)) {
+              rawAlt = extraMatch[1]!;
+              a['extras'] = extraMatch[2]!;
+            } else {
+              rawAlt = value;
+            }
           }
+          a['alt'] = _unescapeImageAlt(rawAlt);
           for (final key in ['width', 'height', 'scale']) {
             if (a[key] is String) {
               final parsed = num.tryParse(a[key]);
@@ -442,6 +494,16 @@ class SemanticTokenParser {
           a['countdown'] =
               a['data-countdown'] != null && a['data-countdown'] != 'false';
           a['fallbackText'] = label;
+          if (i > 0 &&
+              tokens[i - 1]['type'] == 'link_close' &&
+              tokens[i - 1]['markup'] == 'linkify') {
+            a['joinedAfter'] = 'linkify';
+          }
+          if (end + 1 < tokens.length &&
+              tokens[end + 1]['type'] == 'link_open' &&
+              tokens[end + 1]['markup'] == 'linkify') {
+            a['joinedBefore'] = 'linkify';
+          }
           _push(schema.create('local_date', attrs: a, marks: _top.marks));
         }
         i = end;
@@ -466,25 +528,28 @@ class SemanticTokenParser {
           continue;
         }
         final children = t['children'] as List? ?? [];
-        if (children.length == 1 &&
-            children.single['type'] == 'text' &&
-            children.single['content'] == value &&
-            !value.contains(RegExp(r'[<>\r\n]'))) {
-          // tokenizer 确认整段为字面文本。保留 BBCode 等 cook 后处理源，
-          // 不把普通 HTML 放行；文本编辑后由 serializer 恢复常规转义。
-          _text(value, {
-            ..._sourceAttrs(children.single as Map),
-            'literalSource': value,
-          });
-        } else if (children.isNotEmpty &&
+        if (children.isNotEmpty &&
             children.every(
               (c) => c['type'] == 'text' || c['type'] == 'softbreak',
             )) {
-          // 整段仅含字面文本与软换行（如模板多行占位符），每行均已由 tokenizer
-          // 确认为纯文本，保留 literalSource 避免切源码时凭空多出反斜杠。
+          // 仅当某逻辑行恰好为单个未反转义 text 且逐行与原始源码一致时才挂 literalSource，
+          // 避免 \*text\*、实体反转义等多行文本在导出时被跳过转义。
+          final rawLines = value
+              .replaceAll('\r\n', '\n')
+              .replaceAll('\r', '\n')
+              .split('\n');
+          final groups = <List<Map>>[<Map>[]];
           for (final child in children) {
             final c = child as Map;
             if (c['type'] == 'softbreak') {
+              groups.add(<Map>[]);
+            } else {
+              groups.last.add(c);
+            }
+          }
+          final aligned = groups.length == rawLines.length;
+          for (var lineIdx = 0; lineIdx < groups.length; lineIdx++) {
+            if (lineIdx > 0) {
               _push(
                 schema.create(
                   'hard_break',
@@ -492,18 +557,41 @@ class SemanticTokenParser {
                   marks: _top.marks,
                 ),
               );
-            } else {
+            }
+            final group = groups[lineIdx];
+            final singleLine = aligned && group.length == 1;
+            for (final c in group) {
               final line = c['content'] as String? ?? '';
               if (line.isEmpty) continue;
               final attrs = _sourceAttrs(c);
-              if (!line.contains(RegExp(r'[<>\r\n]'))) {
+              if (singleLine &&
+                  line == rawLines[lineIdx] &&
+                  !line.contains(RegExp(r'[<>\r\n]'))) {
                 attrs['literalSource'] = line;
               }
               _text(line, attrs);
             }
           }
         } else {
-          _parse(children);
+          // 保留抑制块级 onebox 展开的前导空格（对齐 Discourse onebox.js parse.inline）。
+          final inlineLeadingSpace = t['leading_space'] == true;
+          final expanded = <dynamic>[];
+          for (var j = 0; j < children.length; j++) {
+            final child = children[j] as Map;
+            final isLinkifyOpen =
+                child['type'] == 'link_open' &&
+                child['markup'] == 'linkify' &&
+                child['info'] == 'auto';
+            final hasLeadingSpace = j == 0
+                ? inlineLeadingSpace
+                : (children[j - 1] as Map)['tag'] == 'br' &&
+                    (children[j - 1] as Map)['leading_space'] == true;
+            if (isLinkifyOpen && hasLeadingSpace) {
+              expanded.add(<String, dynamic>{'type': 'text', 'content': ' '});
+            }
+            expanded.add(child);
+          }
+          _parse(expanded);
         }
         continue;
       }
@@ -527,13 +615,38 @@ class SemanticTokenParser {
         _mark('code', false);
         continue;
       }
+      if (type == 'graphviz') {
+        _open(type, _sourceAttrs(t));
+        _text(value);
+        _close();
+        continue;
+      }
+      // 只配对工具生成的独立目录标记，嵌套 HTML 和不完整标签维持原样。
+      if (type == 'html_block' && _top.type == 'doc' &&
+          value.trim() == '<div data-theme-toc="true">') {
+        final end = tokens.indexWhere((item) => item['type'] == 'html_block', i + 1);
+        if (end > i + 1 && (tokens[end]['content'] as String?)?.trim() == '</div>') {
+          _open('toc');
+          _parse(tokens.sublist(i + 1, end));
+          _close();
+          i = end;
+          continue;
+        }
+      }
       if (type == 'code_block' ||
           type == 'fence' ||
           type == 'html_block' ||
           type == 'math_block') {
+        final isTildeFence =
+            type == 'fence' && (t['markup'] as String? ?? '').startsWith('~');
         _open(
           {'html_block', 'math_block'}.contains(type) ? type : 'code_block',
-          {..._sourceAttrs(t), if (type == 'fence') 'params': t['info'] ?? ''},
+          {
+            ..._sourceAttrs(t),
+            if (type == 'fence') 'params': t['info'] ?? '',
+            if (isTildeFence) 'fence': '~',
+            if (type == 'fence' && value == '\n') 'emptyLine': true,
+          },
         );
         _text(_stripNewline(value));
         _close();
@@ -653,17 +766,34 @@ class SemanticTokenParser {
           }
           if (base == 'link' && open) {
             var attachment = false;
+            var closeIdx = i + 1;
             for (
-              var j = i + 1;
-              j < tokens.length && tokens[j]['type'] != 'link_close';
-              j++
+              ;
+              closeIdx < tokens.length && tokens[closeIdx]['type'] != 'link_close';
+              closeIdx++
             ) {
-              if (tokens[j]['type'] == 'text' &&
-                  (tokens[j]['content'] as String).endsWith('|attachment')) {
-                final s = tokens[j]['content'] as String;
-                tokens[j]['content'] = s.substring(0, s.length - 11);
+              if (!attachment &&
+                  tokens[closeIdx]['type'] == 'text' &&
+                  (tokens[closeIdx]['content'] as String).endsWith(
+                    '|attachment',
+                  )) {
+                final s = tokens[closeIdx]['content'] as String;
+                tokens[closeIdx]['content'] = s.substring(0, s.length - 11);
                 attachment = true;
-                break;
+              }
+            }
+            if (attachment) {
+              final hasVisibleContent = tokens
+                  .sublist(i + 1, closeIdx)
+                  .any(
+                    (tok) =>
+                        tok['type'] != 'text'
+                            ? !(tok['type'] as String).endsWith('_open') &&
+                                !(tok['type'] as String).endsWith('_close')
+                            : (tok['content'] as String).isNotEmpty,
+                  );
+              if (!hasVisibleContent) {
+                throw const SemanticCodecUnsupported('空附件名不受支持');
               }
             }
             // 官方 normalizeLinkText 会把非法 UTF-8 换成替代字符，也会
@@ -718,7 +848,9 @@ class SemanticTokenParser {
             continue;
           }
           final attrs = _sourceAttrs(t);
-          if (base == 'blockquote' && _attr(t, 'data-ai-generated') == 'true') attrs['ai'] = true;
+          if (base == 'blockquote' && _attr(t, 'data-ai-generated') == 'true') {
+            attrs['ai'] = true;
+          }
           if (base == 'footnote') {
             attrs.addAll(Map<String, dynamic>.from(t['meta'] as Map? ?? {}));
           }
@@ -741,8 +873,14 @@ class SemanticTokenParser {
               if (kind.endsWith('_close')) depth--;
             }
             attrs['tight'] = tight;
+            if (base == 'bullet_list' && {'*', '-', '+'}.contains(t['markup'])) {
+              attrs['bullet'] = t['markup'];
+            }
             if (base == 'ordered_list') {
               attrs['order'] = int.tryParse('${_attr(t, 'start')}') ?? 1;
+              if ({'.', ')'}.contains(t['markup'])) {
+                attrs['marker'] = t['markup'];
+              }
             }
           }
           _open(base, attrs);
@@ -768,6 +906,26 @@ class SemanticTokenParser {
     throw SemanticCodecUnsupported('引用布尔格式非法');
   }
 
+  bool _hasEvenTrailingBackslashes(String s) {
+    var count = 0;
+    for (var i = s.length - 1; i >= 0 && s[i] == '\\'; i--) {
+      count++;
+    }
+    return count.isEven;
+  }
+
+  /// 仅反转义图片 alt 受管字符 `[` `]` `` ` `` `|` 及其前导配对反斜杠，
+  /// 严禁反转义 `\_` `\*` `\~` 以免破坏原帖 `![\_test\_]` 往返。
+  String _unescapeImageAlt(String raw) => raw.replaceAllMapped(
+    RegExp(r'(\\+)([[\]`|]|$)'),
+    (m) {
+      final bs = m[1]!;
+      final ch = m[2]!;
+      if (ch.isEmpty) return '\\' * ((bs.length + 1) ~/ 2);
+      return '${'\\' * (bs.length ~/ 2)}$ch';
+    },
+  );
+
   String _stripNewline(String s) =>
       s.endsWith('\n') ? s.substring(0, s.length - 1) : s;
   void _html(String value) {
@@ -776,7 +934,7 @@ class SemanticTokenParser {
       return;
     }
     final opening = RegExp(
-      r'^<([a-z]+)(\s[^>]*)?/?>$',
+      r'^<([a-z]+)(\s[^>]*)?(/?)>$',
       caseSensitive: false,
     ).firstMatch(value);
     final closing = RegExp(
@@ -788,7 +946,9 @@ class SemanticTokenParser {
     }
     final tag = (opening ?? closing)![1]!.toLowerCase();
     final isOpen = opening != null;
-    if (tag == 'br' && isOpen) {
+    final isSelfClosing = opening != null && opening[3] == '/';
+    if (tag == 'br') {
+      if (!isOpen) throw const SemanticCodecUnsupported('不支持闭合 br');
       _push(schema.create('hard_break', marks: _top.marks));
       return;
     }
@@ -803,6 +963,9 @@ class SemanticTokenParser {
       'strike': 'strikethrough',
     };
     if (marks.containsKey(tag)) {
+      if (isSelfClosing) {
+        throw SemanticCodecUnsupported('非 void HTML 标签 $tag 不支持自闭合');
+      }
       _mark(marks[tag]!, isOpen, {'htmlTag': tag});
       return;
     }
@@ -810,6 +973,9 @@ class SemanticTokenParser {
         ? html.parseFragment(value).children.firstOrNull
         : null;
     if (tag == 'a') {
+      if (isSelfClosing) {
+        throw const SemanticCodecUnsupported('非 void HTML 标签 a 不支持自闭合');
+      }
       if (!isOpen) {
         _mark('link', false);
       } else if (element?.attributes['href'] != null) {
@@ -824,11 +990,18 @@ class SemanticTokenParser {
       return;
     }
     if (tag == 'img') {
-      final attrs = Map<String, dynamic>.from(element!.attributes);
+      if (!isOpen) throw const SemanticCodecUnsupported('不支持闭合 img');
+      if (element == null) throw const SemanticCodecUnsupported('非法 img 标签');
+      final attrs = Map<String, dynamic>.from(element.attributes);
       for (final key in ['width', 'height']) {
         if (attrs[key] is String) {
-          attrs[key] = num.tryParse(attrs[key]) ?? attrs[key];
+          final parsed = num.tryParse(attrs[key] as String);
+          if (parsed == null) throw SemanticCodecUnsupported('非法图片数值 $key');
+          attrs[key] = parsed;
         }
+      }
+      if ((attrs['width'] != null) != (attrs['height'] != null)) {
+        attrs['rawHtmlImg'] = true;
       }
       _push(schema.create('image', attrs: attrs, marks: _top.marks));
       return;
@@ -850,6 +1023,9 @@ class SemanticTokenParser {
     };
     if (!allowed.contains(tag)) {
       throw SemanticCodecUnsupported('不支持 HTML tag $tag');
+    }
+    if (isSelfClosing) {
+      throw SemanticCodecUnsupported('非 void HTML 标签 $tag 不支持自闭合');
     }
     if (!isOpen) {
       if (_top.type != 'html_inline' || _top.attrs['tag'] != tag) {

@@ -10,6 +10,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 
+import 'block_text_geometry.dart';
 import 'selectable_block_handle.dart';
 import 'projection.dart';
 import 'selection_geometry.dart';
@@ -92,38 +93,36 @@ class SelectionHitTester {
 
     final blocks = registry.liveHandles;
 
-    // 1. 几何包含;多个重叠时取最小 rect(最内层)。
+    // 1. 几何包含(多个重叠时取最小 rect = 最内层)；
+    // 2. 若无任何块包含该点，同时在单趟内记录最近垂直距离兜底块。
     SelectableBlockHandle? hit;
     double hitArea = double.infinity;
-    for (final h in blocks) {
-      final r = h.globalRect();
-      if (r == null || !r.contains(global)) continue;
-      final area = r.width * r.height;
-      if (area < hitArea) {
-        hitArea = area;
-        hit = h;
-      }
-    }
-    if (hit != null) return _localPosition(hit, global);
-
-    // 2. 最近距离兜底(按到块 rect 的垂直距离)
     SelectableBlockHandle? nearest;
     Rect? nearestRect;
     double best = double.infinity;
     for (final h in blocks) {
       final r = h.globalRect();
       if (r == null) continue;
-      final dy = global.dy < r.top
-          ? r.top - global.dy
-          : global.dy > r.bottom
-          ? global.dy - r.bottom
-          : 0.0;
-      if (dy < best) {
-        best = dy;
-        nearest = h;
-        nearestRect = r;
+      if (r.contains(global)) {
+        final area = r.width * r.height;
+        if (area < hitArea) {
+          hitArea = area;
+          hit = h;
+        }
+      } else if (hit == null) {
+        final dy = global.dy < r.top
+            ? r.top - global.dy
+            : global.dy > r.bottom
+            ? global.dy - r.bottom
+            : 0.0;
+        if (dy < best) {
+          best = dy;
+          nearest = h;
+          nearestRect = r;
+        }
       }
     }
+    if (hit != null) return _localPosition(hit, global);
     if (nearest == null || nearestRect == null) return null;
     // 把点夹进最近块的 rect 再委派(用边缘 y,x 保留以定位行内列)。
     final clamped = Offset(
@@ -141,18 +140,33 @@ class SelectionHitTester {
     if (root is! RenderBox || !root.attached || !root.hasSize) return null;
     final local = root.globalToLocal(global);
     if (!local.dx.isFinite || !local.dy.isFinite) return null;
+    // 离屏保活分块没有有效变换，转换结果是 Offset.zero。此时走共享
+    // 选区的几何命中，避免误选紧贴旧分块顶边的段落。
+    if (local == Offset.zero && root.getTransformTo(null).storage[15] == 0.0) {
+      return null;
+    }
     final result = BoxHitTestResult();
     if (!root.hitTest(result, position: local)) return null;
-    final live = registry.liveHandles;
+
+    // 单次 hit-test 内按 RenderBox 身份局部建表：每个 live handle 只取一次
+    // geometry，按路径 deepest-first O(1) 查表，保留同 RenderBox 原有顺序，
+    // 且不跨帧持有 RenderBox 引用。
+    final byBox = Map<RenderBox, List<(SelectableBlockHandle, BlockTextGeometry)>>
+        .identity();
+    for (final h in registry.liveHandles) {
+      final g = h.geometry;
+      if (g == null) continue;
+      (byBox[g.renderBox] ??= []).add((h, g));
+    }
+    if (byBox.isEmpty) return null;
+
     for (final entry in result.path) {
       final target = entry.target;
       if (target is! RenderBox) continue;
-      for (final h in live) {
-        final g = h.geometry;
-        if (g != null && identical(g.renderBox, target)) {
-          return _localPosition(h, global);
-        }
-      }
+      final candidates = byBox[target];
+      if (candidates == null) continue;
+      final (h, g) = candidates.first;
+      return _localPositionForGeometry(h, g, global);
     }
     return null;
   }
@@ -160,6 +174,14 @@ class SelectionHitTester {
   DocumentPosition? _localPosition(SelectableBlockHandle h, Offset global) {
     final g = h.geometry;
     if (g == null) return null;
+    return _localPositionForGeometry(h, g, global);
+  }
+
+  DocumentPosition _localPositionForGeometry(
+    SelectableBlockHandle h,
+    BlockTextGeometry g,
+    Offset global,
+  ) {
     final local = g.renderBox.globalToLocal(global);
     final tp = g.getPositionForOffset(local);
     return DocumentPosition(
@@ -180,16 +202,65 @@ class SelectionHitTester {
     return (start: wb.start, end: wb.end);
   }
 
+  /// 原子占位(图片/块级对象/高行内组件)边缘处用于手柄半行补偿与放大镜定位的
+  /// 最大行高，避免高图片撑爆拖拽补偿导致手柄命中点倒退回图片内部。
+  static const double maxObjectCaretHeight = 32.0;
+
   /// 位置处 caret 的**全局矩形**(宽 0)。手柄拖拽的半行补偿、放大镜焦点
   /// 「指文字所在行」都用它(对齐 SDK _buildInfoForMagnifier 的 caretRect)。
   /// 块不可见(回收/离屏 NaN)时返回 null。
   Rect? caretRectAt(DocumentPosition pos) {
-    final g = registry.byId(pos.blockId)?.geometry;
-    if (g == null || !g.isLive) return null;
-    final local = g.caretRectAt(pos.renderOffset);
+    final handle = registry.byId(pos.blockId);
+    final g = handle?.geometry;
+    if (handle == null || g == null || !g.isLive) return null;
+    final local = _caretRectInBlock(handle, g, pos.renderOffset);
     final topLeft = g.renderBox.localToGlobal(local.topLeft);
     if (!topLeft.dx.isFinite || !topLeft.dy.isFinite) return null;
     return topLeft & local.size;
+  }
+
+  /// 计算块内 caret 局部矩形；当 [offset] 落在超高原子占位(如独立或行内大图)
+  /// 边缘且底层 caret 被撑高或底边溢出占位盒时，对齐到占位底边并夹紧高度。
+  static Rect _caretRectInBlock(
+    SelectableBlockHandle handle,
+    BlockTextGeometry g,
+    int offset,
+  ) {
+    final raw = g.caretRectAt(offset);
+    if (g.isAtomic) return raw;
+
+    ProjectionEntry? leadingAtom;
+    ProjectionEntry? trailingAtom;
+    for (final entry in handle.projection.entries) {
+      if (!entry.isAtomic || entry.renderLen <= 0) continue;
+      if (offset == entry.renderEnd) {
+        trailingAtom = entry;
+      } else if (offset >= entry.renderStart && offset < entry.renderEnd) {
+        leadingAtom = entry;
+      }
+    }
+    final target = trailingAtom ?? leadingAtom;
+    if (target == null) return raw;
+
+    final boxes = g.getBoxesForSelection(
+      TextSelection(
+        baseOffset: target.renderStart,
+        extentOffset: target.renderEnd,
+      ),
+    );
+    if (boxes.isEmpty) return raw;
+
+    final isTrailing = identical(target, trailingAtom);
+    final box = (isTrailing ? boxes.last : boxes.first).toRect();
+    final overflowsBox = raw.bottom > box.bottom + 4.0;
+    if (raw.height <= maxObjectCaretHeight && !overflowsBox) {
+      return raw;
+    }
+
+    final height = box.height.clamp(0.0, maxObjectCaretHeight);
+    final x = isTrailing ? box.right : box.left;
+    final top = (box.bottom - height).clamp(box.top, box.bottom);
+    return Rect.fromLTWH(x, top, 0, height);
   }
 
   /// 编辑光标的**全局矩形**(宽 0)—— 与 [caretRectAt] 的区别:高度是

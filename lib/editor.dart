@@ -8,7 +8,9 @@
 /// src/editor/ 各文件头注释。
 library;
 
+export 'src/editor/extension/editor_extension.dart';
 export 'src/editor/input/editor_ime_client.dart' show EditorImeClient;
+export 'src/editor/input/editor_shortcut.dart';
 export 'src/editor/input/editor_key_handler.dart' show
         observeModifierKeyEvent,
         primaryModifierHeld,
@@ -26,6 +28,7 @@ export 'src/editor/model/markdown_serializer.dart';
 export 'src/editor/widget/editor_island.dart';
 export 'src/editor/widget/editor_image_grid.dart';
 export 'src/editor/widget/editor_code_block.dart';
+export 'src/editor/widget/editor_preview_source_block.dart';
 export 'src/editor/widget/editor_collapsed_handle.dart'
     show kCollapsedHandleKey;
 export 'src/editor/widget/editor_toolbar.dart';

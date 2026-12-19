@@ -20,7 +20,7 @@ void main() {
   }
   test('父项切换后嵌套列表重新起号', () {
     final doc = load('parents');
-    expect(serializeSemanticFixture(doc), '* mock\n\n  3. child\n  4. next\n\n* other\n\n  7. child\n  8. next');
+    expect(serializeSemanticFixture(doc), fixtures['parents']['raw']);
     final root = doc.content.single;
     expect(root.content.map((item) => item.content.last.attrs['order']), [3, 7]);
   });

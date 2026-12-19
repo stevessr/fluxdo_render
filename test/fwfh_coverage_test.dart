@@ -25,7 +25,7 @@ void main() {
   // 源:flutter_widget_from_html_core-0.17.2 core_widget_factory.dart
   //   u/ins=underline(:951)、s/del/strike=line-through(:783)、
   //   small=0.833x(:730)、big=1.2x(:728)、mark=#ff0/#000(:863)、
-  //   kbd/samp/tt=monospace(:752)、sup/sub=super/sub 0.833x(:897/905)
+  //   samp/tt=monospace(:752)、sup/sub=super/sub 0.833x(:897/905)，kbd 单独画按键。
   const inlineStyleExpect = <String, InlineStyleKind>{
     'u': InlineStyleKind.underline,
     'ins': InlineStyleKind.underline,
@@ -35,7 +35,7 @@ void main() {
     'small': InlineStyleKind.small,
     'big': InlineStyleKind.big,
     'mark': InlineStyleKind.mark,
-    'kbd': InlineStyleKind.monospace,
+    'kbd': InlineStyleKind.kbd,
     'samp': InlineStyleKind.monospace,
     'tt': InlineStyleKind.monospace,
     'sup': InlineStyleKind.superscript,

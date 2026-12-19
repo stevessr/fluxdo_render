@@ -24,6 +24,8 @@ library;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../config/render_style.dart';
+import '../config/typography_spec.dart';
 import '../flatten/flatten_cache.dart';
 import '../flatten/inline_flattener.dart';
 import '../node/node.dart';
@@ -36,6 +38,7 @@ import 'link_handler.dart';
 import 'local_date_handler.dart';
 import 'math_handler.dart';
 import 'mention_handler.dart';
+import 'table_column_layout.dart';
 
 /// 直绘段落的样式快照(由 InlineSpanText 传给 CachedParagraphText 原子登记)。
 @immutable
@@ -67,6 +70,7 @@ class ParagraphWarmupStyle {
 class WarmupContext {
   const WarmupContext({
     required this.baseStyle,
+    this.tableHeaderStyle,
     required this.theme,
     required this.flattener,
     required this.env,
@@ -75,6 +79,8 @@ class WarmupContext {
   });
 
   final TextStyle baseStyle;
+  // 表头须从应用可变字体字重映射前的正文派生，直接保留真实挂载样式。
+  final TextStyle? tableHeaderStyle;
   final ThemeData theme;
   final InlineFlattener flattener;
   final ParagraphEnv env;
@@ -174,10 +180,16 @@ class ParagraphWarmupScope extends InheritedWidget {
   const ParagraphWarmupScope({
     super.key,
     required this.tracker,
+    this.inTable = false,
     required super.child,
   });
 
   final ParagraphWarmupTracker tracker;
+  final bool inTable;
+
+  static bool insideTable(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<ParagraphWarmupScope>()?.inTable ??
+      false;
 
   /// 只读查询(不注册 rebuild 依赖):tracker 本身是可变容器。
   static ParagraphWarmupTracker? maybeOf(BuildContext context) =>
@@ -185,7 +197,51 @@ class ParagraphWarmupScope extends InheritedWidget {
 
   @override
   bool updateShouldNotify(ParagraphWarmupScope oldWidget) =>
-      !identical(tracker, oldWidget.tracker);
+      !identical(tracker, oldWidget.tracker) || inTable != oldWidget.inTable;
+}
+
+/// 表格以自己的可用宽度登记一次。几十个窄列样本会把正文预热宽度挤成单列宽度。
+class TableWarmupBoundary extends StatefulWidget {
+  const TableWarmupBoundary({
+    super.key,
+    required this.sample,
+    required this.child,
+  });
+  final WarmupContext sample;
+  final Widget child;
+
+  @override
+  State<TableWarmupBoundary> createState() => _TableWarmupBoundaryState();
+}
+
+class _TableWarmupBoundaryState extends State<TableWarmupBoundary> {
+  ParagraphWarmupTracker? _tracker;
+
+  @override
+  Widget build(BuildContext context) {
+    final outer = context
+        .dependOnInheritedWidgetOfExactType<ParagraphWarmupScope>();
+    if (outer?.inTable ?? false) {
+      _tracker?.remove(this);
+      _tracker = null;
+      return widget.child;
+    }
+    final tracker = outer?.tracker ?? ParagraphWarmupProbe.globalTracker;
+    if (!identical(_tracker, tracker)) _tracker?.remove(this);
+    _tracker = tracker;
+    tracker.put(this, widget.sample);
+    return ParagraphWarmupScope(
+      tracker: tracker,
+      inTable: true,
+      child: widget.child,
+    );
+  }
+
+  @override
+  void dispose() {
+    _tracker?.remove(this);
+    super.dispose();
+  }
 }
 
 /// 挂载环境探针(默认全局入口，兼容未包裹 [ParagraphWarmupScope] 的场景)。
@@ -349,20 +405,14 @@ class ParagraphWarmup {
     AttachmentDownloadHandler? onDownloadAttachment,
     GlyphPrebaker? glyphBaker,
     double? devicePixelRatio,
+    TableWarmupCursor? tableCursor,
     int startIndex = 0,
     int budgetMicros = 4000,
   }) {
     final sw = Stopwatch()..start();
     final newlyLaidOut =
         glyphBaker == null ? null : <ParagraphLayoutEntry>[];
-    var nextIndex = -1;
-    for (var i = startIndex; i < nodes.length; i++) {
-      if (sw.elapsedMicroseconds > budgetMicros) {
-        nextIndex = i;
-        break;
-      }
-      final node = nodes[i];
-      if (node is! ParagraphNode) continue;
+    void warm(ParagraphNode node, WarmupContext ctx, int totalImagesInPost) {
       final flat = FlattenCache.acquire(
         inlines: node.inlines,
         baseStyle: ctx.baseStyle,
@@ -387,8 +437,7 @@ class ParagraphWarmup {
       // 直绘判据同 InlineSpanText；缓存 key 绝不能保留临时 flatten 产物。
       final projection = flat.projection;
       final data = flat.layoutData;
-      if (data != null &&
-          !projection.hasInlineCode && !projection.hasSpanMention) {
+      if (data != null && !projection.hasInlineBackground) {
         final missesBefore = ParagraphLayoutCache.misses;
         final entry = ParagraphLayoutCache.obtain(
           data,
@@ -403,14 +452,139 @@ class ParagraphWarmup {
       }
       FlattenCache.release(flat); // 交互产物立即释放；纯文字留 LRU 待复用。
     }
-    if (glyphBaker != null &&
-        newlyLaidOut != null &&
-        newlyLaidOut.isNotEmpty) {
+
+    var nextIndex = -1;
+    bool expired() => sw.elapsedMicroseconds > budgetMicros;
+    for (var i = startIndex; i < nodes.length; i++) {
+      if (expired()) {
+        nextIndex = i;
+        break;
+      }
+      final node = nodes[i];
+      if (node is ParagraphNode) {
+        warm(node, ctx, totalImagesInPost);
+      } else if (node is TableNode &&
+          tableCursor != null &&
+          !tableCursor._step(node, ctx, expired, warm)) {
+        nextIndex = i;
+        break;
+      }
+    }
+    if (glyphBaker != null && newlyLaidOut != null && newlyLaidOut.isNotEmpty) {
       glyphBaker.enqueueEntries(
         newlyLaidOut,
         devicePixelRatio: devicePixelRatio ?? 1.0,
       );
     }
     return nextIndex;
+  }
+}
+
+/// 一次停滚只预热附近的单元格，以免远处的大表驱逐即将用到的段落。
+/// 游标只记录数据位置，不在空闲回调之间持有 BuildContext 或交互对象。
+class TableWarmupCursor {
+  int _remaining = 128;
+
+  // 列宽只保留数值，不占段落缓存。连续宽表可以多看几张，仍按每次
+  // 空闲回调的时间预算逐格让出；同一张表的多个分段只计一次。
+  int _measurementBudget = 1024;
+  TableNode? _measured;
+  TableNode? _node;
+  int _row = 0;
+  int _column = 0;
+  int _block = 0;
+  int _images = 0;
+
+  bool _step(
+    TableNode node,
+    WarmupContext ctx,
+    bool Function() expired,
+    void Function(ParagraphNode, WarmupContext, int) warm,
+  ) {
+    final whole = node.wholeTable;
+    final cells = whole.rows.length * whole.columnCount;
+    if (_remaining == 0 &&
+        (cells > _measurementBudget || identical(_measured, whole))) {
+      return true;
+    }
+    final style = FluxdoRenderStyle.of(ctx.theme);
+    final card = style.tableStyle == FluxdoTableStyle.card;
+    final headerStyle =
+        ctx.tableHeaderStyle ??
+        style.applyFontWeight(
+          ctx.baseStyle.copyWith(
+            fontWeight: FluxdoTypographySpec.emphasisWeight,
+          ),
+        );
+    final metrics = TableColumnLayout.measure(
+      node,
+      ctx.baseStyle,
+      headerStyle,
+      ctx.env.textScaler,
+      isFixedWidth: style.tableWidthMode == FluxdoTableWidthMode.fixed,
+      shouldYield: expired,
+    );
+    if (!metrics.isComplete) return false;
+    if (!identical(_measured, whole)) {
+      _measurementBudget -= cells;
+      _measured = whole;
+    }
+    if (_remaining == 0) return true;
+    if (!identical(_node, node)) {
+      _node = node;
+      _row = _column = _block = 0;
+      _images = countImageRuns([node]);
+    }
+    final widths = metrics.widthsFor(ctx.maxWidth, isCard: card);
+    for (; _row < node.rows.length; _row++) {
+      final row = node.rows[_row];
+      final header = node.hasHeader && _row == 0;
+      for (; _column < row.length && _column < widths.length; _column++) {
+        if (_remaining == 0) {
+          _node = null;
+          return true;
+        }
+        if (expired()) return false;
+        final cell = row[_column];
+        final padding = TableColumnLayout.cellPadding(
+          col: _column,
+          columnCount: widths.length,
+          isCard: card,
+          isHeader: header,
+          hasBody: node.rows.length > 1,
+        );
+        final width = BoxConstraints.tightFor(
+          width: widths[_column],
+        ).deflate(padding).maxWidth;
+        for (; _block < cell.children.length; _block++) {
+          final block = cell.children[_block];
+          if (block is! ParagraphNode) continue;
+          if (expired()) return false;
+          final env = ctx.env;
+          warm(
+            block,
+            WarmupContext(
+              baseStyle: header || cell.isHeader ? headerStyle : ctx.baseStyle,
+              theme: ctx.theme,
+              flattener: ctx.flattener,
+              env: ParagraphEnv(
+                rootStyle: env.rootStyle,
+                textAlign: block.textAlign ?? env.textAlign,
+                textDirection: env.textDirection,
+                textScaler: env.textScaler,
+              ),
+              minWidth: width,
+              maxWidth: width,
+            ),
+            _images,
+          );
+        }
+        _block = 0;
+        _remaining--;
+      }
+      _column = 0;
+    }
+    _node = null;
+    return true;
   }
 }

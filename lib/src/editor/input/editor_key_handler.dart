@@ -13,29 +13,43 @@ import 'package:flutter/widgets.dart';
 
 import '../model/editable_text_content.dart' show MarkKind;
 import '../model/editor_state.dart';
+import 'editor_shortcut.dart';
 
 /// 处理结果由调用方(FluxdoEditor 的 Focus.onKeyEvent)透传给框架。
 ///
 /// [onMoveVertical]:上下键的垂直光标移动。需要行几何(RenderParagraph),
 /// 纯 EditorState 做不了 → 由 FluxdoEditor 注入实现。
 ///
-/// [onClipboardCopy]/[onClipboardCut]/[onClipboardPaste]:剪贴板三键。
-/// 剪贴板 IO(Clipboard API)与粘贴的 markdown 导入(cook 链路,异步)
-/// 都不属于纯状态层 → 由 FluxdoEditor 注入;未注入时按键不处理(ignored)。
+/// [onMoveByWord]/[onMoveToLineBoundary]/[onMoveToDocumentBoundary]/[onMoveByPage]:
+/// 桌面端词/行/文首尾/翻页导航；未注入时由本层提供基于文本与块的兜底实现。
 ///
-/// 退格/删除/回车在**框架侧本地处理**并返回 handled(EditableText +
-/// DefaultTextEditingShortcuts 同款,平台不再收到该键)。与平台 insertText
-/// 流的一致性由两道围栏保证:macOS 键盘管理器逐键串行(应答前不路由下一
-/// 键,setEditingState 先于应答入队)+ 段落切换时重开输入连接(框架按
-/// client ID 丢弃旧连接的迟到消息,见 EditorImeClient.syncFromState)。
+/// [onDeleteWord]/[onDeleteToLineBoundary]:按词/删至行首删除；未注入时走纯文本兜底。
+///
+/// [onFormatCode]/[onInsertHorizontalRule]/[onToggleEditorMode]:
+/// 上下文代码格式化(`Cmd/Ctrl+E`)、分隔线(`Cmd/Ctrl+Shift+_`)、
+/// 富文本/源码切换(`Ctrl+M`)回调。
+///
+/// [onClipboardCopy]/[onClipboardCut]/[onClipboardPaste]/[onClipboardPastePlainText]:
+/// 剪贴板快捷键。未注入时按键不处理(ignored)。
 KeyEventResult handleEditorKeyEvent(
   EditorState state,
   KeyEvent event, {
   required void Function() onEdited,
   void Function(int direction, {required bool extend})? onMoveVertical,
+  void Function(int direction, {required bool extend})? onMoveByWord,
+  void Function(int direction, {required bool extend})? onMoveToLineBoundary,
+  void Function(int direction, {required bool extend})?
+  onMoveToDocumentBoundary,
+  void Function(int direction, {required bool extend})? onMoveByPage,
+  void Function(int direction)? onDeleteWord,
+  void Function(int direction)? onDeleteToLineBoundary,
+  void Function()? onFormatCode,
+  void Function()? onInsertHorizontalRule,
+  void Function()? onToggleEditorMode,
   void Function()? onClipboardCopy,
   void Function()? onClipboardCut,
   void Function()? onClipboardPaste,
+  void Function()? onClipboardPastePlainText,
 }) {
   // 修饰键自跟踪必须在下面的 KeyUp 早退**之前**做,否则永远收不到抬起,
   // 本地状态会一直卡在按下。
@@ -54,56 +68,199 @@ KeyEventResult handleEditorKeyEvent(
   }
 
   final isMac = defaultTargetPlatform == TargetPlatform.macOS;
+  final isApple = isMac || defaultTargetPlatform == TargetPlatform.iOS;
   final pressed = HardwareKeyboard.instance;
-  final primary = (isMac ? pressed.isMetaPressed : pressed.isControlPressed) ||
+  final ctrl = pressed.isControlPressed;
+  final meta = pressed.isMetaPressed;
+  final alt = pressed.isAltPressed;
+  final primary =
+      (isMac ? meta : ctrl) ||
       (!_producedPrintable(event) && _isSyntheticModifiedKey(event));
-  final shift = _shiftHeld(event, pressed);
+  final shift = _shiftHeld(pressed);
 
-  // 跨段选区 + 可打印字符:IME 窗口只覆盖单段,平台模型里没有这个跨段
-  // 选区 —— 直接放行会让平台把字符插进**过期的单段模型**,再经 diff 写进
-  // 错误位置。先本地删选区(收敛为单段折叠光标,监听器会同步 setEditingState
-  // 刷新平台模型),然后 skipRemainingHandlers 把按键交还平台 IME:
-  // 渠道 FIFO 保证平台先应用新模型再处理该键 → 字符插在正确位置。
-  final sel = state.selection;
-  if (sel != null && !sel.isSingleBlock) {
-    final ch = event.character;
-    final isPrintable = ch != null &&
-        ch.isNotEmpty &&
-        !primary &&
-        ch.codeUnitAt(0) >= 0x20;
-    if (isPrintable) {
-      state.deleteSelection();
-      onEdited();
-      return KeyEventResult.skipRemainingHandlers;
+  // 扩展点按键责任链：按优先级优先运行，命中即拦截，ignored 透传至默认快捷键。
+  if (state.extensions.hasKeyHandlers) {
+    final extResult = state.extensions.dispatchKeyEvent(
+      state,
+      event,
+      onEdited: onEdited,
+    );
+    if (extResult != KeyEventResult.ignored) {
+      return extResult;
     }
   }
 
   bool handled = true;
   switch (event.logicalKey) {
     case LogicalKeyboardKey.arrowLeft:
-      state.moveCaretHorizontal(-1, extend: shift);
+      if (isApple && primary && !alt) {
+        if (onMoveToLineBoundary != null) {
+          onMoveToLineBoundary(-1, extend: shift);
+        } else {
+          _moveToBlockBoundaryFallback(state, -1, extend: shift);
+        }
+      } else if (isApple ? (alt && !primary) : (primary && !alt)) {
+        if (onMoveByWord != null) {
+          onMoveByWord(-1, extend: shift);
+        } else {
+          _moveByWordFallback(state, -1, extend: shift);
+        }
+      } else if (!primary && !alt) {
+        state.moveCaretHorizontal(-1, extend: shift);
+      } else {
+        handled = false;
+      }
     case LogicalKeyboardKey.arrowRight:
-      state.moveCaretHorizontal(1, extend: shift);
+      if (isApple && primary && !alt) {
+        if (onMoveToLineBoundary != null) {
+          onMoveToLineBoundary(1, extend: shift);
+        } else {
+          _moveToBlockBoundaryFallback(state, 1, extend: shift);
+        }
+      } else if (isApple ? (alt && !primary) : (primary && !alt)) {
+        if (onMoveByWord != null) {
+          onMoveByWord(1, extend: shift);
+        } else {
+          _moveByWordFallback(state, 1, extend: shift);
+        }
+      } else if (!primary && !alt) {
+        state.moveCaretHorizontal(1, extend: shift);
+      } else {
+        handled = false;
+      }
     case LogicalKeyboardKey.arrowUp:
-      onMoveVertical?.call(-1, extend: shift);
+      if (isApple && primary && !alt) {
+        if (onMoveToDocumentBoundary != null) {
+          onMoveToDocumentBoundary(-1, extend: shift);
+        } else {
+          _moveToDocumentBoundaryFallback(state, -1, extend: shift);
+        }
+      } else if (alt && !primary && !shift) {
+        if (state.moveCurrentBlock(delta: -1)) onEdited();
+      } else if (!primary && !alt) {
+        onMoveVertical?.call(-1, extend: shift);
+      } else {
+        handled = false;
+      }
     case LogicalKeyboardKey.arrowDown:
-      onMoveVertical?.call(1, extend: shift);
+      if (isApple && primary && !alt) {
+        if (onMoveToDocumentBoundary != null) {
+          onMoveToDocumentBoundary(1, extend: shift);
+        } else {
+          _moveToDocumentBoundaryFallback(state, 1, extend: shift);
+        }
+      } else if (alt && !primary && !shift) {
+        if (state.moveCurrentBlock(delta: 1)) onEdited();
+      } else if (!primary && !alt) {
+        onMoveVertical?.call(1, extend: shift);
+      } else {
+        handled = false;
+      }
+    case LogicalKeyboardKey.home:
+      if (isApple && !alt) {
+        // 已拍板：macOS Home 按原生语义跳文首
+        if (onMoveToDocumentBoundary != null) {
+          onMoveToDocumentBoundary(-1, extend: shift);
+        } else {
+          _moveToDocumentBoundaryFallback(state, -1, extend: shift);
+        }
+      } else if (!isApple && primary && !alt) {
+        if (onMoveToDocumentBoundary != null) {
+          onMoveToDocumentBoundary(-1, extend: shift);
+        } else {
+          _moveToDocumentBoundaryFallback(state, -1, extend: shift);
+        }
+      } else if (!isApple && !primary && !alt) {
+        // 已拍板：Win/Linux Home 跳视觉行首
+        if (onMoveToLineBoundary != null) {
+          onMoveToLineBoundary(-1, extend: shift);
+        } else {
+          _moveToBlockBoundaryFallback(state, -1, extend: shift);
+        }
+      } else {
+        handled = false;
+      }
+    case LogicalKeyboardKey.end:
+      if (isApple && !alt) {
+        // 已拍板：macOS End 按原生语义跳文尾
+        if (onMoveToDocumentBoundary != null) {
+          onMoveToDocumentBoundary(1, extend: shift);
+        } else {
+          _moveToDocumentBoundaryFallback(state, 1, extend: shift);
+        }
+      } else if (!isApple && primary && !alt) {
+        if (onMoveToDocumentBoundary != null) {
+          onMoveToDocumentBoundary(1, extend: shift);
+        } else {
+          _moveToDocumentBoundaryFallback(state, 1, extend: shift);
+        }
+      } else if (!isApple && !primary && !alt) {
+        // 已拍板：Win/Linux End 跳视觉行尾
+        if (onMoveToLineBoundary != null) {
+          onMoveToLineBoundary(1, extend: shift);
+        } else {
+          _moveToBlockBoundaryFallback(state, 1, extend: shift);
+        }
+      } else {
+        handled = false;
+      }
+    case LogicalKeyboardKey.pageUp when !primary && !alt:
+      if (onMoveByPage != null) {
+        onMoveByPage(-1, extend: shift);
+      } else {
+        _moveToDocumentBoundaryFallback(state, -1, extend: shift);
+      }
+    case LogicalKeyboardKey.pageDown when !primary && !alt:
+      if (onMoveByPage != null) {
+        onMoveByPage(1, extend: shift);
+      } else {
+        _moveToDocumentBoundaryFallback(state, 1, extend: shift);
+      }
     case LogicalKeyboardKey.backspace:
-      state.backspace();
-      onEdited();
+      if (isApple && primary && !alt) {
+        if (onDeleteToLineBoundary != null) {
+          onDeleteToLineBoundary(-1);
+        } else {
+          _deleteToBlockBoundaryFallback(state, -1);
+        }
+        onEdited();
+      } else if (isApple ? (alt && !primary) : (primary && !alt)) {
+        if (onDeleteWord != null) {
+          onDeleteWord(-1);
+        } else {
+          _deleteWordFallback(state, -1);
+        }
+        onEdited();
+      } else if (!primary && !alt) {
+        state.backspace();
+        onEdited();
+      } else {
+        handled = false;
+      }
     case LogicalKeyboardKey.delete:
-      state.deleteForward();
-      onEdited();
+      if (isApple ? (alt && !primary) : (primary && !alt)) {
+        if (onDeleteWord != null) {
+          onDeleteWord(1);
+        } else {
+          _deleteWordFallback(state, 1);
+        }
+        onEdited();
+      } else if (!primary && !alt) {
+        state.deleteForward();
+        onEdited();
+      } else {
+        handled = false;
+      }
     // primary+Enter 不吃:落到底部返回 ignored('\n' < 0x20 不触发
     // skipRemainingHandlers),冒泡给宿主的提交快捷键(Cmd/Ctrl+Enter 发送)。
-    case LogicalKeyboardKey.enter when !primary:
-    case LogicalKeyboardKey.numpadEnter when !primary:
+    case LogicalKeyboardKey.enter when !primary && !alt:
+    case LogicalKeyboardKey.numpadEnter when !primary && !alt:
       state.sealHistory();
       state.splitBlock();
       onEdited();
-    case LogicalKeyboardKey.tab:
-      // 列表项:缩进/反缩进;普通文本块:插入制表符(Shift+Tab 无操作,
-      // 但仍 handled —— 防 Tab 焦点遍历把焦点带走)。
+    case LogicalKeyboardKey.tab when !primary && !alt:
+      // 列表项缩进/反缩进；非列表项在 IR 模式下按裸 Tab 尝试一键跃过展开态行内闭定界符
+      // （仍返回 handled 防止 Tab 焦点遍历带离编辑区；代码块与表格 Tab 由子组件消费）。
       final sel = state.selection;
       final block =
           sel == null ? null : state.textBlockById(sel.extent.blockId);
@@ -113,86 +270,124 @@ KeyEventResult handleEditorKeyEvent(
         } else {
           state.indentListItem();
         }
+        onEdited();
       } else if (!shift) {
-        state.insertText('\t');
+        state.jumpOutOfIrClosingDelimiter();
       }
-      onEdited();
-    // ---- 格式快捷键(M2) ----
-    case LogicalKeyboardKey.keyB when primary:
-      state.toggleMark(MarkKind.strong);
-      onEdited();
-    case LogicalKeyboardKey.keyI when primary:
-      state.toggleMark(MarkKind.em);
-      onEdited();
-    case LogicalKeyboardKey.keyE when primary:
-      state.toggleMark(MarkKind.inlineCode);
-      onEdited();
-    case LogicalKeyboardKey.keyX when primary && shift:
-      state.toggleMark(MarkKind.lineThrough);
-      onEdited();
-    // 块级格式(对齐 Discourse composer toolbar 键位):
-    // Cmd/Ctrl+Shift+7/8/9 列表与引用、Cmd/Ctrl+Alt+0..4 段落/标题。
-    // 注:键位清单同步维护于宿主 composer_shortcuts.dart(帮助浮层/
-    // tooltip 事实源),改动需两处同步。
-    case LogicalKeyboardKey.digit7 when primary && shift:
-      state.toggleList(ordered: true);
-      onEdited();
-    case LogicalKeyboardKey.digit8 when primary && shift:
-      state.toggleList(ordered: false);
-      onEdited();
-    case LogicalKeyboardKey.digit9 when primary && shift:
-      state.toggleQuote();
-      onEdited();
-    case LogicalKeyboardKey.digit0 when primary && pressed.isAltPressed:
-      state.setHeading(null);
-      onEdited();
-    case LogicalKeyboardKey.digit1 when primary && pressed.isAltPressed:
-      state.setHeading(1);
-      onEdited();
-    case LogicalKeyboardKey.digit2 when primary && pressed.isAltPressed:
-      state.setHeading(2);
-      onEdited();
-    case LogicalKeyboardKey.digit3 when primary && pressed.isAltPressed:
-      state.setHeading(3);
-      onEdited();
-    case LogicalKeyboardKey.digit4 when primary && pressed.isAltPressed:
-      state.setHeading(4);
-      onEdited();
-    case LogicalKeyboardKey.digit5 when primary && pressed.isAltPressed:
-      state.setHeading(5);
-      onEdited();
-    case LogicalKeyboardKey.digit6 when primary && pressed.isAltPressed:
-      state.setHeading(6);
-      onEdited();
-    // ---- 剪贴板 ----
-    case LogicalKeyboardKey.keyC when primary:
-      if (onClipboardCopy == null) {
-        handled = false;
-      } else {
-        onClipboardCopy();
-      }
-    case LogicalKeyboardKey.keyX when primary:
-      if (onClipboardCut == null) {
-        handled = false;
-      } else {
-        onClipboardCut();
-      }
-    case LogicalKeyboardKey.keyV when primary:
-      if (onClipboardPaste == null) {
-        handled = false;
-      } else {
-        onClipboardPaste();
-      }
-    case LogicalKeyboardKey.keyA when primary:
-      state.selectAll();
-    case LogicalKeyboardKey.keyZ when primary && shift:
-      state.redo();
-      onEdited();
-    case LogicalKeyboardKey.keyZ when primary:
-      state.undo();
-      onEdited();
     default:
-      handled = false;
+      final command = EditorShortcut.match(
+        event.logicalKey,
+        primary: primary,
+        shift: shift,
+        alt: alt,
+        ctrl: ctrl,
+        meta: meta,
+        isMac: isMac,
+      );
+      switch (command) {
+        // ---- 格式快捷键 ----
+        case EditorShortcut.bold:
+          state.toggleMark(MarkKind.strong);
+          onEdited();
+        case EditorShortcut.italic:
+          state.toggleMark(MarkKind.em);
+          onEdited();
+        case EditorShortcut.underline:
+          state.toggleMark(MarkKind.underline);
+          onEdited();
+        case EditorShortcut.inlineCode:
+          if (onFormatCode != null) {
+            onFormatCode();
+          } else {
+            state.toggleMark(MarkKind.inlineCode);
+            onEdited();
+          }
+        case EditorShortcut.strikethrough:
+          state.toggleMark(MarkKind.lineThrough);
+          onEdited();
+        case EditorShortcut.clearFormatting:
+          state.clearFormatting();
+          onEdited();
+        case EditorShortcut.hr:
+          if (onInsertHorizontalRule != null) {
+            onInsertHorizontalRule();
+          } else {
+            handled = false;
+          }
+        // 跨平台模式切换，保留系统最小化快捷键。
+        case EditorShortcut.switchEditorMode:
+          if (onToggleEditorMode != null) {
+            onToggleEditorMode();
+          } else {
+            handled = false;
+          }
+        // 块级格式。
+        case EditorShortcut.numberedList:
+          state.toggleList(ordered: true);
+          onEdited();
+        case EditorShortcut.bulletList:
+          state.toggleList(ordered: false);
+          onEdited();
+        case EditorShortcut.quote:
+          state.toggleQuote();
+          onEdited();
+        case EditorShortcut.paragraph:
+          state.setHeading(null);
+          onEdited();
+        case EditorShortcut.heading1:
+          state.setHeading(1);
+          onEdited();
+        case EditorShortcut.heading2:
+          state.setHeading(2);
+          onEdited();
+        case EditorShortcut.heading3:
+          state.setHeading(3);
+          onEdited();
+        case EditorShortcut.heading4:
+          state.setHeading(4);
+          onEdited();
+        case EditorShortcut.heading5:
+          state.setHeading(5);
+          onEdited();
+        case EditorShortcut.heading6:
+          state.setHeading(6);
+          onEdited();
+        // ---- 剪贴板 ----
+        case EditorShortcut.copy:
+          if (onClipboardCopy == null) {
+            handled = false;
+          } else {
+            onClipboardCopy();
+          }
+        case EditorShortcut.cut:
+          if (onClipboardCut == null) {
+            handled = false;
+          } else {
+            onClipboardCut();
+          }
+        case EditorShortcut.pastePlainText:
+          if (onClipboardPastePlainText == null) {
+            handled = false;
+          } else {
+            onClipboardPastePlainText();
+          }
+        case EditorShortcut.paste:
+          if (onClipboardPaste == null) {
+            handled = false;
+          } else {
+            onClipboardPaste();
+          }
+        case EditorShortcut.selectAll:
+          state.selectAll();
+        case EditorShortcut.redo:
+          state.redo();
+          onEdited();
+        case EditorShortcut.undo:
+          state.undo();
+          onEdited();
+        case null:
+          handled = false;
+      }
   }
   if (handled) return KeyEventResult.handled;
 
@@ -200,10 +395,11 @@ KeyEventResult handleEditorKeyEvent(
   // insertText 路径(注:不能 handled,否则嵌入层不再路由给
   // NSTextInputContext,字符进不了输入通道),同时**不冒泡** Flutter
   // 框架内的上层 handler。否则宿主 app 的全局单键快捷键(j/k/d/s
-  // 话题导航等,其文本输入豁免只认 EditableText 祖先)会把字母抢走,
-  // 表现为"很多字母打不出来"。
+  // 话题导航等)会把字母抢走。
   final ch = event.character;
   if (!primary &&
+      !ctrl &&
+      !meta &&
       ch != null &&
       ch.isNotEmpty &&
       ch.codeUnitAt(0) >= 0x20 &&
@@ -211,6 +407,217 @@ KeyEventResult handleEditorKeyEvent(
     return KeyEventResult.skipRemainingHandlers;
   }
   return KeyEventResult.ignored;
+}
+
+// ---------------------------------------------------------------------
+// 纯状态层导航 / 删词兜底实现（无 RenderParagraph 布局几何时使用）
+// ---------------------------------------------------------------------
+
+void _moveToDocumentBoundaryFallback(
+  EditorState state,
+  int direction, {
+  required bool extend,
+}) {
+  final blocks = state.blocks;
+  if (blocks.isEmpty) return;
+  final sel = state.selection;
+  final boundaryBlock = direction < 0 ? blocks.first : blocks.last;
+  if (!extend && boundaryBlock is IslandBlock) {
+    // 孤岛禁止折叠落岛，非扩选跳至文档首/尾孤岛时统一整选 0..1。
+    state.updateSelection(
+      EditorSelection(
+        base: EditorPosition(blockId: boundaryBlock.id, offset: 0),
+        extent: EditorPosition(blockId: boundaryBlock.id, offset: 1),
+      ),
+    );
+    return;
+  }
+  final target = direction < 0
+      ? EditorPosition(blockId: blocks.first.id, offset: 0)
+      : EditorPosition(
+          blockId: blocks.last.id,
+          offset: blocks.last is TextBlock
+              ? state.displayBlockFor(blocks.last as TextBlock).selectionLength
+              : blocks.last.selectionLength,
+        );
+  final nextSel = extend && sel != null
+      ? EditorSelection(base: sel.base, extent: target)
+      : EditorSelection.collapsed(target);
+  if (nextSel.isCollapsed && boundaryBlock is IslandBlock) {
+    state.updateSelection(
+      EditorSelection(
+        base: EditorPosition(blockId: boundaryBlock.id, offset: 0),
+        extent: EditorPosition(blockId: boundaryBlock.id, offset: 1),
+      ),
+    );
+    return;
+  }
+  state.updateSelection(nextSel);
+}
+
+void _moveToBlockBoundaryFallback(
+  EditorState state,
+  int direction, {
+  required bool extend,
+}) {
+  final sel = state.selection;
+  if (sel == null) return;
+  final block = state.textBlockById(sel.extent.blockId);
+  if (block == null) return;
+  final text = state.displayBlockFor(block).content.text;
+  final off = sel.extent.offset.clamp(0, text.length);
+  final int targetOffset;
+  if (direction < 0) {
+    final nl = off == 0 ? -1 : text.lastIndexOf('\n', off - 1);
+    targetOffset = nl < 0 ? 0 : nl + 1;
+  } else {
+    final nl = text.indexOf('\n', off);
+    targetOffset = nl < 0 ? text.length : nl;
+  }
+  final target = EditorPosition(blockId: block.id, offset: targetOffset);
+  state.updateSelection(
+    extend
+        ? EditorSelection(base: sel.base, extent: target)
+        : EditorSelection.collapsed(target),
+  );
+}
+
+bool _isWordChar(int codeUnit) {
+  return (codeUnit >= 0x30 && codeUnit <= 0x39) ||
+      (codeUnit >= 0x41 && codeUnit <= 0x5A) ||
+      (codeUnit >= 0x61 && codeUnit <= 0x7A) ||
+      codeUnit == 0x5F ||
+      codeUnit >= 0x80;
+}
+
+int _wordStepOffset(String text, int offset, int direction) {
+  final len = text.length;
+  var pos = offset.clamp(0, len);
+  if (direction < 0) {
+    if (pos == 0) return 0;
+    while (pos > 0 && !_isWordChar(text.codeUnitAt(pos - 1))) {
+      pos--;
+    }
+    while (pos > 0 && _isWordChar(text.codeUnitAt(pos - 1))) {
+      pos--;
+    }
+    return pos;
+  }
+  if (pos >= len) return len;
+  while (pos < len && !_isWordChar(text.codeUnitAt(pos))) {
+    pos++;
+  }
+  while (pos < len && _isWordChar(text.codeUnitAt(pos))) {
+    pos++;
+  }
+  return pos;
+}
+
+void _moveByWordFallback(
+  EditorState state,
+  int direction, {
+  required bool extend,
+}) {
+  final sel = state.selection;
+  if (sel == null) return;
+  if (!extend && !sel.isCollapsed) {
+    final norm = state.normalizedSelection()!;
+    final collapsed = direction < 0 ? norm.$1 : norm.$2;
+    if (state.blockById(collapsed.blockId) is IslandBlock) {
+      // 选区端点在孤岛上时禁止折叠落岛，交由水平导航离开孤岛或保持整选。
+      state.moveCaretHorizontal(direction, extend: false);
+      return;
+    }
+    state.updateSelection(EditorSelection.collapsed(collapsed));
+    return;
+  }
+  final pos = sel.extent;
+  final block = state.textBlockById(pos.blockId);
+  if (block == null) {
+    state.moveCaretHorizontal(direction, extend: extend);
+    return;
+  }
+  final text = state.displayBlockFor(block).content.text;
+  final nextOff = _wordStepOffset(text, pos.offset, direction);
+  if (nextOff != pos.offset) {
+    final target = EditorPosition(blockId: block.id, offset: nextOff);
+    state.updateSelection(
+      extend
+          ? EditorSelection(base: sel.base, extent: target)
+          : EditorSelection.collapsed(target),
+    );
+    return;
+  }
+  // 已在块边界，跨块步进
+  final idx = state.indexOfBlock(block.id);
+  final neighborIdx = direction < 0 ? idx - 1 : idx + 1;
+  if (neighborIdx < 0 || neighborIdx >= state.blocks.length) return;
+  final neighbor = state.blocks[neighborIdx];
+  if (!extend && neighbor is IslandBlock) {
+    // 非扩选按词跨入孤岛时统一整选 0..1，禁止生成折叠落岛选区。
+    state.updateSelection(
+      EditorSelection(
+        base: EditorPosition(blockId: neighbor.id, offset: 0),
+        extent: EditorPosition(blockId: neighbor.id, offset: 1),
+      ),
+    );
+    return;
+  }
+  final target = neighbor is IslandBlock
+      ? EditorPosition(blockId: neighbor.id, offset: direction < 0 ? 0 : 1)
+      : EditorPosition(
+          blockId: neighbor.id,
+          offset: direction < 0 ? (neighbor as TextBlock).content.length : 0,
+        );
+  final nextSel = extend
+      ? EditorSelection(base: sel.base, extent: target)
+      : EditorSelection.collapsed(target);
+  if (nextSel.isCollapsed && neighbor is IslandBlock) {
+    state.updateSelection(
+      EditorSelection(
+        base: EditorPosition(blockId: neighbor.id, offset: 0),
+        extent: EditorPosition(blockId: neighbor.id, offset: 1),
+      ),
+    );
+    return;
+  }
+  state.updateSelection(nextSel);
+}
+
+void _deleteWordFallback(EditorState state, int direction) {
+  final sel = state.selection;
+  if (sel == null) return;
+  if (!sel.isCollapsed) {
+    state.deleteSelection();
+    return;
+  }
+  state.runAtomicEdit(() {
+    _moveByWordFallback(state, direction, extend: true);
+    if (state.selection != null && !state.selection!.isCollapsed) {
+      state.deleteSelection();
+    } else if (direction < 0) {
+      state.backspace();
+    } else {
+      state.deleteForward();
+    }
+  });
+}
+
+void _deleteToBlockBoundaryFallback(EditorState state, int direction) {
+  final sel = state.selection;
+  if (sel == null) return;
+  if (!sel.isCollapsed) {
+    state.deleteSelection();
+    return;
+  }
+  state.runAtomicEdit(() {
+    _moveToBlockBoundaryFallback(state, direction, extend: true);
+    if (state.selection != null && !state.selection!.isCollapsed) {
+      state.deleteSelection();
+    } else if (direction < 0) {
+      state.backspace();
+    }
+  });
 }
 
 // ---------------------------------------------------------------------
@@ -254,24 +661,35 @@ DateTime? _lastModifierDownAt;
 // 表现为方向键把整个岛"选中")。同一文件上方 Win+V 那段注释是同类问题
 // 的另一例 —— 平台注入/IME 介入时修饰键状态不可信。
 //
-// 判据改为**合取**:全局状态说按着 **且** 本处理器确实收到过 Shift 按下
-// 而没收到抬起。编辑器有焦点时真实的 shift+方向键两个事件都会到这里,
-// 不影响正常扩选;而"焦点在 IME 窗口时丢掉的抬起"不会污染本地状态。
-bool _localShiftDown = false;
+// 判据改为**合取**(仅限 Windows):全局状态说按着 **且** 本处理器确实收到过
+// 左/右 Shift 按下且未抬起。分键追踪左右 Shift，松开单边不清另一边。
+// 非 Windows 平台直接信任 HardwareKeyboard.instance.isShiftPressed。
+final Set<LogicalKeyboardKey> _localShiftKeys = <LogicalKeyboardKey>{};
 
 void _trackShift(KeyEvent event) {
   final k = event.logicalKey;
   if (k != LogicalKeyboardKey.shiftLeft && k != LogicalKeyboardKey.shiftRight) {
     return;
   }
-  if (event is KeyDownEvent) _localShiftDown = true;
-  if (event is KeyUpEvent) _localShiftDown = false;
+  if (event is KeyDownEvent) {
+    _localShiftKeys.add(k);
+  } else if (event is KeyUpEvent) {
+    _localShiftKeys.remove(k);
+  }
 }
 
-bool _shiftHeld(KeyEvent event, HardwareKeyboard pressed) =>
-    pressed.isShiftPressed &&
-    _localShiftDown &&
-    _physicalHeld(pressed, PhysicalKeyboardKey.shiftLeft, PhysicalKeyboardKey.shiftRight);
+bool _shiftHeld(HardwareKeyboard pressed) {
+  if (defaultTargetPlatform != TargetPlatform.windows) {
+    return pressed.isShiftPressed;
+  }
+  return pressed.isShiftPressed &&
+      _localShiftKeys.isNotEmpty &&
+      _physicalHeld(
+        pressed,
+        PhysicalKeyboardKey.shiftLeft,
+        PhysicalKeyboardKey.shiftRight,
+      );
+}
 
 // 注:曾尝试给 primary(Ctrl/Cmd)也加一条 physicalKeysPressed 析取兜底,
 // 实测直接翻车——Windows 上 Ctrl+V 松开 Ctrl 后 physicalKeysPressed 会
@@ -359,11 +777,38 @@ bool _producedPrintable(KeyEvent event) {
 /// 漏用它的实测后果:宿主 `_handleEnterAsSoftBreak` 的判据是
 /// `soft == shift`,Shift 卡住时「回车=软换行」被反转成分段 —— 用户设置
 /// 了「回车不空行」,回车却插出空行。
-bool shiftModifierHeld() {
-  final pressed = HardwareKeyboard.instance;
-  return pressed.isShiftPressed &&
-      _localShiftDown &&
-      _physicalHeld(pressed, PhysicalKeyboardKey.shiftLeft, PhysicalKeyboardKey.shiftRight);
+bool shiftModifierHeld() => _shiftHeld(HardwareKeyboard.instance);
+
+int _modifierObserverRefs = 0;
+
+bool _hardwareKeyObserver(KeyEvent event) {
+  observeModifierKeyEvent(event);
+  return false;
+}
+
+/// 挂载全局硬件键盘修饰键观察者（引用计数，成对调用 [detachModifierKeyObserver]）。
+/// 观察者固定返回 false，绝不消费任何按键事件。
+void attachModifierKeyObserver() {
+  if (_modifierObserverRefs == 0) {
+    HardwareKeyboard.instance.addHandler(_hardwareKeyObserver);
+  }
+  _modifierObserverRefs++;
+}
+
+/// 卸载全局硬件键盘修饰键观察者。
+void detachModifierKeyObserver() {
+  if (_modifierObserverRefs <= 0) return;
+  _modifierObserverRefs--;
+  if (_modifierObserverRefs == 0) {
+    HardwareKeyboard.instance.removeHandler(_hardwareKeyObserver);
+    resetModifierKeyTracking();
+  }
+}
+
+/// 清空修饰键的本地跟踪状态（切后台/窗口失焦/测试隔离）。
+void resetModifierKeyTracking() {
+  _localShiftKeys.clear();
+  _lastModifierDownAt = null;
 }
 
 /// 清空修饰键的本地跟踪状态。
@@ -372,10 +817,7 @@ bool shiftModifierHeld() {
 /// 测试之间必须重置,否则上个用例按下的 Ctrl 会连同补偿窗口一起
 /// 污染下一个用例。
 @visibleForTesting
-void debugResetModifierState() {
-  _localShiftDown = false;
-  _lastModifierDownAt = null;
-}
+void debugResetModifierState() => resetModifierKeyTracking();
 
 /// 喂修饰键自跟踪状态(宿主层非编辑器焦点场景用)。
 ///

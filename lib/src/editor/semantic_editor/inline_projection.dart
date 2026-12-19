@@ -27,11 +27,26 @@ bool _validSemanticAttrs(
   return true;
 }
 
-bool _validSemanticLinkAttrs(Map<String, dynamic> attrs) => _validSemanticAttrs(
-  attrs,
-  strings: {'href', 'filename', 'data-orig-href', 'title', 'markup'},
-  booleans: {'attachment', 'isAtom', 'editorLinkSourcePresent', 'editorIsAutoLink'},
-);
+bool _validSemanticLinkAttrs(Map<String, dynamic> attrs) {
+  if (!_validSemanticAttrs(
+    attrs,
+    strings: {'href', 'filename', 'data-orig-href', 'title', 'markup'},
+    booleans: {
+      'attachment',
+      'isAtom',
+      'editorLinkSourcePresent',
+      'editorIsAutoLink',
+    },
+  )) {
+    return false;
+  }
+  for (final key in ['href', 'data-orig-href']) {
+    final value = attrs[key];
+    if (value == null) continue;
+    if (value is! String || !isSafeSemanticUrl(value)) return false;
+  }
+  return true;
+}
 
 /// 正式 codec 将软硬换行统一为 hard_break；换行占一个文本坐标而非 atom。
 bool _semanticInlineBreak(SemanticNode node) =>
@@ -41,9 +56,7 @@ bool _semanticInlineBreak(SemanticNode node) =>
     _validSemanticAttrs(node.attrs, booleans: {'soft'});
 
 int _semanticInlineLength(SemanticNode node) =>
-    node.type == 'check'
-    ? 3
-    : node.type == 'html_inline'
+    node.type == 'html_inline'
     ? node.content.fold(0, (sum, child) => sum + _semanticInlineLength(child))
     : _semanticInlineBreak(node) || _semanticInlineAtom(node) != null
     ? 1
@@ -71,6 +84,15 @@ InlineNode? _semanticInlineAtom(SemanticNode node) {
   final a = node.attrs;
   if (!_validSemanticInlineMarks(node)) return null;
   switch (node.type) {
+    case 'check':
+      if (!_validSemanticAttrs(a, booleans: {'checked', 'permanent'})) {
+        return null;
+      }
+      final permanent = a['permanent'] == true;
+      return ChecklistRun(
+        checked: permanent || a['checked'] == true,
+        permanent: permanent,
+      );
     case 'math_inline':
       if (a['content'] is! String ||
           !{null, 'tex', 'asciimath'}.contains(a['mathType'])) {
@@ -146,14 +168,35 @@ InlineNode? _semanticInlineAtom(SemanticNode node) {
       );
     case 'hashtag':
       if (a['ref'] is! String ||
-          !_validSemanticAttrs(a, strings: {'ref', 'href'})) {
+          !_validSemanticAttrs(a, strings: {'ref', 'href'}) ||
+          (a['href'] is String &&
+              !isSafeSemanticUrl(a['href'] as String, allowEmpty: true))) {
         return null;
       }
       return LinkRun(href: a['href'] as String? ?? '',
         hashtagRef: a['ref'], children: [TextRun('#${a['ref']}')]);
     case 'mention':
-      if (a['username'] is! String || a['href'] is! String) return null;
+      if (a['username'] is! String ||
+          a['href'] is! String ||
+          !isSafeSemanticUrl(a['href'] as String)) {
+        return null;
+      }
       return MentionRun(username: a['username'], href: a['href']);
+    case 'onebox_inline':
+      if (a['url'] is! String ||
+          (a['url'] as String).isEmpty ||
+          !isSafeSemanticUrl(a['url'] as String) ||
+          a['title'] is! String ||
+          (a['title'] as String).isEmpty ||
+          !_validSemanticAttrs(a, strings: {'url', 'title', 'cssClass'}) ||
+          node.marks.any((m) => m.type == 'link' || m.type == 'code')) {
+        return null;
+      }
+      return LinkRun(
+        href: a['url'] as String,
+        children: [TextRun(a['title'] as String)],
+        isOneboxLink: true,
+      );
     case 'local_date':
       if (a['date'] is! String ||
           !_validSemanticAttrs(
@@ -230,6 +273,7 @@ InlineNode? _semanticInlineAtom(SemanticNode node) {
 }
 
 Map<String, dynamic> _semanticAtomAttrs(InlineNode atom) => switch (atom) {
+  ChecklistRun a => {'checked': a.checked, 'permanent': a.permanent},
   MathInlineRun a => {'content': a.latex},
   FootnoteRefRun a => {'id': int.tryParse(a.number) == null ? null : int.parse(a.number) - 1,
     'label': a.markdownLabel, 'contentHtml': a.contentHtml},
@@ -265,6 +309,12 @@ Map<String, dynamic> _semanticAtomAttrs(InlineNode atom) => switch (atom) {
     'endTime': a.endTime,
     'range': a.range,
   },
+  LinkRun a when a.isOneboxLink => {
+    'url': a.href,
+    'title': a.children.every((c) => c is TextRun)
+        ? a.children.cast<TextRun>().map((c) => c.text).join()
+        : null,
+  },
   LinkRun a => {
     'ref': a.hashtagRef,
     'href': a.href,
@@ -280,6 +330,47 @@ Map<String, dynamic> _semanticAtomAttrs(InlineNode atom) => switch (atom) {
   _ => throw const SemanticEditorUnsupported('未知 atom 类型'),
 };
 
+final _linkifySchemeUrlRe = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://[^\s/][^\s]*$');
+final _linkifyEmailRe = RegExp(
+  r'^(?:mailto:)?[^\s@]+@[^\s@]+\.[^\s@]+$',
+  caseSensitive: false,
+);
+final _linkifyBareDomainRe = RegExp(
+  r'^[^\s./:@?#]+(?:\.[^\s./:@?#]+)+(?::\d+)?(?:[/?#][^\s]*)?$',
+);
+
+/// 校验文本与目标是否仍满足裸自动链接（`linkify` / `bare`）导出条件。
+///
+/// 文本含空白或不再匹配合法 URL/邮箱形态时返回 false，避免导出断链。
+bool _isLinkifiableBareLink(String text, String? href) {
+  if (text.isEmpty ||
+      href == null ||
+      href.isEmpty ||
+      text.contains(kAtomChar) ||
+      RegExp(r'\s').hasMatch(text)) {
+    return false;
+  }
+  final validShape = _linkifySchemeUrlRe.hasMatch(text) ||
+      _linkifyEmailRe.hasMatch(text) ||
+      _linkifyBareDomainRe.hasMatch(text);
+  if (!validShape) return false;
+  bool matchesTarget(String candidate) {
+    if (text == candidate) return true;
+    try {
+      return text == Uri.decodeFull(candidate);
+    } on ArgumentError {
+      return false;
+    }
+  }
+  if (matchesTarget(href)) return true;
+  for (final scheme in const ['http://', 'mailto:']) {
+    if (href.startsWith(scheme) && matchesTarget(href.substring(scheme.length))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 SemanticNode _rewriteSemanticAtom(SemanticNode source, InlineNode next) {
   final old = _semanticInlineAtom(source)!;
   if (old == next) return source;
@@ -288,7 +379,9 @@ SemanticNode _rewriteSemanticAtom(SemanticNode source, InlineNode next) {
   }
   final before = _semanticAtomAttrs(old), after = _semanticAtomAttrs(next);
   final attrs = {
-    ...(old is LinkRun && source.type != 'hashtag'
+    ...(old is LinkRun &&
+            source.type != 'hashtag' &&
+            source.type != 'onebox_inline'
         ? source.marks.firstWhere((m) => m.type == 'link').attrs
         : source.attrs),
   };
@@ -304,16 +397,33 @@ SemanticNode _rewriteSemanticAtom(SemanticNode source, InlineNode next) {
   if (source.type == 'hashtag' && next is LinkRun) {
     // 仅更新映射字段，来源 token 扩展属性保持不变。
     result = source.copy(attrs: attrs);
+  } else if (source.type == 'onebox_inline' && next is LinkRun) {
+    if (!next.isOneboxLink || next.children.any((c) => c is! TextRun)) {
+      throw const SemanticEditorUnsupported('行内预览属性无法无损表达');
+    }
+    result = source.copy(attrs: attrs);
   } else if (next is LinkRun && old is LinkRun) {
     if (next.children.any((c) => c is! TextRun)) {
       throw const SemanticEditorUnsupported('链接子树编辑有歧义');
+    }
+    final newText = next.children.cast<TextRun>().map((c) => c.text).join();
+    if ({'linkify', 'bare'}.contains(attrs['markup']) &&
+        !_isLinkifiableBareLink(newText, attrs['href'] as String?)) {
+      // 裸自动链接编辑后含空白或不再满足可 linkify 形态时清除 markup，
+      // 防止序列化导出断链，并保持原子来源字段确保回投影一致。
+      attrs.remove('markup');
+      attrs['isAtom'] = true;
+      if (!attrs.containsKey('editorLinkSourcePresent')) {
+        attrs['editorLinkSourcePresent'] = next.editorLinkSource != null;
+        attrs['editorIsAutoLink'] = next.editorLinkSource?.isAutoLink;
+      }
     }
     // markup 与来源三态由属性差量共同维护，避免切换尖括号时丢失裸链来源。
     result = SemanticNode(
       source.type,
       attrs: source.attrs,
       content: source.content,
-      text: next.children.cast<TextRun>().map((c) => c.text).join(),
+      text: newText,
       marks: [
         for (final mark in source.marks)
           mark.type == 'link' ? SemanticMark('link', attrs) : mark,
@@ -363,7 +473,7 @@ const _semanticHtmlStyles = <String, MarkKind>{
   'mark': MarkKind.markStyle,
   'sup': MarkKind.superscript,
   'sub': MarkKind.subscript,
-  'kbd': MarkKind.monospaceStyle,
+  'kbd': MarkKind.kbd,
   'u': MarkKind.underline,
   's': MarkKind.lineThrough,
   'strike': MarkKind.lineThrough,
@@ -389,29 +499,193 @@ EditableTextContent? _projectSemanticHtml(SemanticNode node) {
     softBreaks: content.softBreaks);
 }
 
+bool _sameMarksAtOffset(
+  EditableTextContent a,
+  int offsetA,
+  EditableTextContent b,
+  int offsetB,
+) {
+  final ma = [
+    for (final m in a.marks)
+      if (m.start <= offsetA && offsetA < m.end)
+        (m.kind, m.attr, m.isAutoLink),
+  ];
+  final mb = [
+    for (final m in b.marks)
+      if (m.start <= offsetB && offsetB < m.end)
+        (m.kind, m.attr, m.isAutoLink),
+  ];
+  if (ma.length != mb.length) return false;
+  for (final item in ma) {
+    if (!mb.remove(item)) return false;
+  }
+  return true;
+}
+
+bool _isPureStyleHtmlSubtree(SemanticNode node) {
+  if (node.type != 'html_inline') return false;
+  if (!_semanticHtmlStyles.containsKey(node.attrs['tag'])) return false;
+  if (node.attrs.keys.any((k) => k != 'tag')) return false;
+  return node.content.every(
+    (c) => c.type != 'html_inline' || _isPureStyleHtmlSubtree(c),
+  );
+}
+
+List<MarkSpan> _htmlWrapperMarks(SemanticNode child) {
+  final inner = SemanticEditorProjection._inline(child)!;
+  final wrapper = _projectSemanticHtml(child)!;
+  return wrapper.marks.take(wrapper.marks.length - inner.marks.length).toList();
+}
+
+bool _contentHasWrapperMarks(
+  EditableTextContent content,
+  List<MarkSpan> wrapperMarks,
+) {
+  if (content.length == 0) return true;
+  for (final mark in wrapperMarks) {
+    final covered = content.marks.any(
+      (m) =>
+          m.kind == mark.kind &&
+          m.attr == mark.attr &&
+          m.start == 0 &&
+          m.end == content.length,
+    );
+    if (!covered) return false;
+  }
+  return true;
+}
+
 /// 逐层按原始路径分配编辑，不以扁平 mark 重建 HTML 树。
 /// 跨 HTML 边界的替换没有唯一父节点，必须在提交前拒绝。
 List<SemanticNode> _rewriteSemanticNested(SemanticNode parent,
     EditableTextContent old, EditableTextContent next, {bool allowNewAtoms = false}) {
+  // prefix/suffix 同时比对文本字符、softBreak、atom 与位置 marks，
+  // 防止同字异样式（如 `<mark>重点</mark>` 段首输入普通 `"重"`）误落入标签内部。
+  bool samePos(int a, int b) {
+    if (old.text[a] != next.text[b]) return false;
+    if (old.softBreaks.contains(a) != next.softBreaks.contains(b)) return false;
+    final oldAtom = old.atoms[a];
+    final nextAtom = next.atoms[b];
+    if (oldAtom != null || nextAtom != null) {
+      if (oldAtom == null || nextAtom == null) return false;
+      if (old.atoms.values.any((v) => identical(v, nextAtom))) {
+        if (!identical(oldAtom, nextAtom)) return false;
+      } else if (oldAtom != nextAtom) {
+        return false;
+      }
+    }
+    return _sameMarksAtOffset(old, a, next, b);
+  }
+
   var prefix = 0;
-  while (prefix < old.length && prefix < next.length &&
-      old.text[prefix] == next.text[prefix]) { prefix++; }
+  while (prefix < old.length && prefix < next.length && samePos(prefix, prefix)) {
+    prefix++;
+  }
   var suffix = 0;
-  while (suffix < old.length - prefix && suffix < next.length - prefix &&
-      old.text[old.length - suffix - 1] == next.text[next.length - suffix - 1]) {
+  while (suffix < old.length - prefix &&
+      suffix < next.length - prefix &&
+      samePos(old.length - suffix - 1, next.length - suffix - 1)) {
     suffix++;
   }
+  final oldEditEnd = old.length - suffix;
   final delta = next.length - old.length;
+  final isPureInsert = delta > 0 && prefix == oldEditEnd;
+
+  final children = parent.content;
+  final projectedList = <EditableTextContent>[];
+  final starts = <int>[];
+  final ends = <int>[];
+  var cursor = 0;
+  for (final child in children) {
+    final proj = SemanticEditorProjection._inline(
+      SemanticNode('paragraph', content: [child]),
+    )!;
+    projectedList.add(proj);
+    starts.add(cursor);
+    cursor += proj.length;
+    ends.add(cursor);
+  }
+
+  bool canAbsorbBoundaryInsert(
+    SemanticNode child,
+    EditableTextContent inserted,
+  ) {
+    if (_semanticInlineBreak(child) || _semanticInlineAtom(child) != null) {
+      return false;
+    }
+    if (child.type == 'html_inline') {
+      final wm = _htmlWrapperMarks(child);
+      return wm.isNotEmpty && _contentHasWrapperMarks(inserted, wm);
+    }
+    return !inserted.marks.any((m) => !_kinds.containsValue(m.kind));
+  }
+
+  int? insertOwnerIndex;
+  int? insertSiblingBeforeIndex;
+  if (isPureInsert) {
+    final inserted = next.slice(prefix, prefix + delta);
+    for (var i = 0; i < children.length; i++) {
+      if (starts[i] < prefix && prefix < ends[i]) {
+        insertOwnerIndex = i;
+        break;
+      }
+    }
+    if (insertOwnerIndex == null) {
+      int? leftIdx;
+      int? rightIdx;
+      for (var i = 0; i < children.length; i++) {
+        if (ends[i] == prefix && starts[i] < ends[i]) leftIdx = i;
+        if (starts[i] == prefix && starts[i] < ends[i] && rightIdx == null) {
+          rightIdx = i;
+        }
+      }
+      if (leftIdx != null &&
+          canAbsorbBoundaryInsert(children[leftIdx], inserted)) {
+        insertOwnerIndex = leftIdx;
+      } else if (rightIdx != null &&
+          canAbsorbBoundaryInsert(children[rightIdx], inserted)) {
+        insertOwnerIndex = rightIdx;
+      } else {
+        insertSiblingBeforeIndex =
+            rightIdx ?? (leftIdx != null ? leftIdx + 1 : children.length);
+      }
+    }
+  }
+
+  if (insertSiblingBeforeIndex != null) {
+    final inserted = next.slice(prefix, prefix + delta);
+    final siblingNodes = SemanticEditorProjection._rewrite(
+      SemanticNode('paragraph'),
+      EditableTextContent.empty,
+      inserted,
+      allowNewAtoms: allowNewAtoms,
+    );
+    final result = <SemanticNode>[];
+    for (var i = 0; i < children.length; i++) {
+      if (i == insertSiblingBeforeIndex) result.addAll(siblingNodes);
+      result.add(children[i]);
+    }
+    if (insertSiblingBeforeIndex == children.length) {
+      result.addAll(siblingNodes);
+    }
+    return result;
+  }
+
   final result = <SemanticNode>[];
-  var offset = 0;
   var assigned = false;
-  for (final child in parent.content) {
-    final projected = SemanticEditorProjection._inline(
-      SemanticNode('paragraph', content: [child]))!;
-    final end = offset + projected.length;
-    final owns = !assigned && delta != 0 && prefix >= offset && prefix <= end &&
-        old.length - suffix <= end;
-    if (delta != 0 && prefix < end && old.length - suffix > end) {
+  for (var i = 0; i < children.length; i++) {
+    final child = children[i];
+    final projected = projectedList[i];
+    final offset = starts[i];
+    final end = ends[i];
+    final owns = isPureInsert
+        ? i == insertOwnerIndex
+        : (!assigned &&
+            delta != 0 &&
+            prefix >= offset &&
+            prefix <= end &&
+            oldEditEnd <= end);
+    if (!isPureInsert && delta != 0 && prefix < end && oldEditEnd > end) {
       throw const SemanticEditorUnsupported('跨 HTML 子树的替换来源不明确');
     }
     final startNext = offset + (assigned ? delta : 0);
@@ -420,49 +694,61 @@ List<SemanticNode> _rewriteSemanticNested(SemanticNode parent,
       throw const SemanticEditorUnsupported('HTML 来源坐标不一致');
     }
     final piece = next.slice(startNext, endNext);
-    if (piece == projected) {
+    if (_sameEditableContent(piece, projected)) {
       result.add(child);
-    } else if (child.type == 'check') {
-      if (const ['[ ]', '[x]', '[X]'].contains(piece.text)) {
-        result.add(child.copy(attrs: {...child.attrs,
-          'checked': piece.text != '[ ]', 'permanent': piece.text == '[X]'}));
-      } else {
-        // 用户将 checklist 标记改为普通文字时，仍保留来源扩展属性。
-        result.add(SemanticNode('text', text: piece.text,
-          attrs: child.attrs, marks: child.marks));
-      }
     } else if (child.type == 'html_inline') {
-      final inner = SemanticEditorProjection._inline(child)!;
-      // 去除此层施加的显示样式，子层保留；禁止静默丢弃样式编辑。
-      final wrapper = _projectSemanticHtml(child)!;
-      final wrapperMarks = wrapper.marks.take(wrapper.marks.length - inner.marks.length);
-      final remaining = [...piece.marks];
-      for (final mark in wrapperMarks) {
-        final index = remaining.indexWhere((m) => m.kind == mark.kind &&
-          m.attr == mark.attr && m.start == 0 && m.end == piece.length);
-        if (index < 0 && piece.length > 0) {
-          throw const SemanticEditorUnsupported('HTML 外层样式必须保留');
+      if (piece.length == 0 &&
+          (parent.type != 'html_inline' || children.length > 1) &&
+          _isPureStyleHtmlSubtree(child)) {
+        // 删空纯样式 html_inline 直接移除，避免残留幽灵空壳标签（如 <kbd></kbd>）。
+      } else {
+        final inner = SemanticEditorProjection._inline(child)!;
+        // 去除此层施加的显示样式，子层保留；禁止静默丢弃样式编辑。
+        final wrapperMarks = _htmlWrapperMarks(child);
+        if (child.marks.isEmpty &&
+            _isPureStyleHtmlSubtree(child) &&
+            !_contentHasWrapperMarks(piece, wrapperMarks)) {
+          // 取消全部或部分纯样式，保留其内部的链接、文字与其他样式。
+          result.addAll(
+            SemanticEditorProjection._rewrite(
+              child,
+              inner,
+              piece,
+              allowNewAtoms: allowNewAtoms,
+            ),
+          );
+          assigned = assigned || owns;
+          continue;
         }
-        if (index >= 0) {
-          remaining.removeWhere((m) => m.kind == mark.kind &&
+        final remaining = [...piece.marks];
+        for (final mark in wrapperMarks) {
+          final index = remaining.indexWhere((m) => m.kind == mark.kind &&
             m.attr == mark.attr && m.start == 0 && m.end == piece.length);
-          // 编辑模型会合并同类重叠 marks；嵌套同标签仍由原树区分。
-          if (inner.marks.any((m) => m.kind == mark.kind &&
-              m.attr == mark.attr && m.start == 0 && m.end == inner.length)) {
-            remaining.add(MarkSpan(start: 0, end: piece.length,
-              kind: mark.kind, attr: mark.attr, isAutoLink: mark.isAutoLink));
+          if (index < 0 && piece.length > 0) {
+            throw const SemanticEditorUnsupported('HTML 外层样式必须保留');
+          }
+          if (index >= 0) {
+            remaining.removeAt(index);
+            // 编辑模型在单层合并同类 marks 时，嵌套同标签由原树补回内层一份。
+            final stillHas = remaining.any((m) => m.kind == mark.kind &&
+              m.attr == mark.attr && m.start == 0 && m.end == piece.length);
+            if (!stillHas &&
+                inner.marks.any((m) => m.kind == mark.kind &&
+                  m.attr == mark.attr && m.start == 0 && m.end == inner.length)) {
+              remaining.add(MarkSpan(start: 0, end: piece.length,
+                kind: mark.kind, attr: mark.attr, isAutoLink: mark.isAutoLink));
+            }
           }
         }
+        final updated = EditableTextContent(text: piece.text, marks: remaining,
+          atoms: piece.atoms, softBreaks: piece.softBreaks);
+        result.add(child.copy(content: SemanticEditorProjection._rewrite(child, inner, updated, allowNewAtoms: allowNewAtoms)));
       }
-      final updated = EditableTextContent(text: piece.text, marks: remaining,
-        atoms: piece.atoms, softBreaks: piece.softBreaks);
-      result.add(child.copy(content: SemanticEditorProjection._rewrite(child, inner, updated, allowNewAtoms: allowNewAtoms)));
     } else {
       result.addAll(SemanticEditorProjection._rewrite(
         SemanticNode('paragraph', content: [child]), projected, piece, allowNewAtoms: allowNewAtoms));
     }
     assigned = assigned || owns;
-    offset = end;
   }
   if (delta != 0 && !assigned) {
     throw const SemanticEditorUnsupported('HTML 插入没有唯一来源');
@@ -476,6 +762,22 @@ SemanticNode _newSemanticAtom(InlineNode atom) {
     final node = SemanticNode('hashtag', attrs: _semanticAtomAttrs(atom));
     if (_semanticInlineAtom(node) != atom) {
       throw const SemanticEditorUnsupported('新增 hashtag 属性无法完整表达');
+    }
+    return node;
+  }
+  if (atom is LinkRun && atom.isOneboxLink) {
+    if (atom.children.length != 1 || atom.children.single is! TextRun) {
+      throw const SemanticEditorUnsupported('新增行内预览标题无法无损表达');
+    }
+    final node = SemanticNode(
+      'onebox_inline',
+      attrs: {
+        'url': atom.href,
+        'title': (atom.children.single as TextRun).text,
+      },
+    );
+    if (_semanticInlineAtom(node) != atom) {
+      throw const SemanticEditorUnsupported('新增行内预览属性无法完整表达');
     }
     return node;
   }
@@ -497,6 +799,7 @@ SemanticNode _newSemanticAtom(InlineNode atom) {
   }
   final type = switch (atom) {
     ImageRun() => 'image', EmojiRun() => 'emoji', MentionRun() => 'mention',
+    ChecklistRun() => 'check',
     LocalDateRun() => 'local_date', MathInlineRun() => 'math_inline',
     FootnoteRefRun() => 'footnote_ref',
     _ => throw const SemanticEditorUnsupported('新增 atom 类型尚未声明'),

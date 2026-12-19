@@ -43,6 +43,14 @@ void main() {
       marks: const [MarkSpan(start: 1, end: 4, kind: MarkKind.smallStyle)],
     ),
     'kbd': EditableTextContent(
+      text: '按CtrlShift.插入',
+      marks: const [
+        MarkSpan(start: 1, end: 5, kind: MarkKind.kbd),
+        MarkSpan(start: 5, end: 10, kind: MarkKind.kbd),
+        MarkSpan(start: 10, end: 11, kind: MarkKind.kbd),
+      ],
+    ),
+    'samp': EditableTextContent(
       text: 'abcdef',
       marks: const [MarkSpan(start: 1, end: 4, kind: MarkKind.monospaceStyle)],
     ),

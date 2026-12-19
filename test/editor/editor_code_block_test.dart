@@ -199,4 +199,39 @@ void main() {
     expect(sel.base.blockId, island.id);
     expect(sel.extent.offset, 1, reason: '整选岛');
   });
+
+  testWidgets(
+    '桌面端编辑态顶栏提示与更多按钮贴右对齐（不漂移到中间）',
+    variant: const TargetPlatformVariant({TargetPlatform.macOS}),
+    (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 640,
+            child: EditorCodeBlock(
+              node: const CodeBlockNode(
+                id: 'c-align',
+                code: 'const a = 1;',
+                language: 'dart',
+              ),
+              autoEdit: true,
+              onChanged: (_, _) {},
+              onContextMenu: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final blockRect = tester.getRect(find.byType(EditorCodeBlock));
+    final hintRect = tester.getRect(find.text('Esc 取消 · 点击外部保存'));
+    final menuRect = tester.getRect(find.byTooltip('代码块操作'));
+
+    // 更多按钮贴近卡片右边缘，提示紧靠更多按钮左侧（整体右对齐而非居中）
+    expect(blockRect.right - menuRect.right, lessThan(20));
+    expect(menuRect.left, greaterThanOrEqualTo(hintRect.right));
+    expect(hintRect.left, greaterThan(blockRect.center.dx));
+  });
 }

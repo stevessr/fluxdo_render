@@ -212,10 +212,7 @@ class RenderQuoteCard extends StatelessWidget {
       );
     }
 
-    return Padding(
-      padding: EdgeInsets.symmetric(vertical: nested ? 4 : 6),
-      child: card,
-    );
+    return card;
   }
 
   Widget _buildPostHeader({

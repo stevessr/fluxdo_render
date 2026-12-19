@@ -4,11 +4,12 @@
 /// HtmlTextMapper 块级换行)。选区恰好覆盖单个代码块全部内容时带 language。
 library;
 
-import 'package:flutter/rendering.dart';
+import 'package:flutter/widgets.dart';
 
 import '../flatten/soft_break.dart';
+import 'hit_tester.dart';
+import 'selectable_block_handle.dart';
 import 'selection_data.dart';
-import 'projection.dart';
 import 'selection_geometry.dart';
 import 'selection_range.dart';
 import 'selection_registry.dart';
@@ -18,8 +19,62 @@ class SelectionExporter {
 
   final SelectionRegistry registry;
 
+  /// 计算块所属内部滚动容器（及显式 clipBounds）在全局坐标系下的可视交集矩形。
+  /// 普通段落不在任何内部滚动容器内且无 clipBounds，直接返回 null。
+  Rect? interiorClipRect(SelectableBlockId? id) {
+    if (id == null) return null;
+    final handle = registry.byId(id);
+    if (handle == null) return null;
+    return _interiorClipRectForHandle(handle);
+  }
+
+  /// 判断块是否位于指定内部滚动容器 [scrollable] 之内。
+  bool isBlockInScrollable(SelectableBlockId? id, ScrollableState? scrollable) {
+    if (id == null || scrollable == null) return false;
+    final handle = registry.byId(id);
+    if (handle == null) return false;
+    return _handleInScrollable(handle, scrollable);
+  }
+
+  static bool _handleInScrollable(
+    SelectableBlockHandle handle,
+    ScrollableState scrollable,
+  ) {
+    final scrollables = handle.interiorScrollablesGetter?.call();
+    if (scrollables == null || scrollables.isEmpty) return false;
+    for (final s in scrollables) {
+      if (identical(s, scrollable)) return true;
+    }
+    return false;
+  }
+
+  static Rect? _interiorClipRectForHandle(SelectableBlockHandle handle) {
+    Rect? clip = handle.clipBoundsGetter?.call();
+    final scrollables = handle.interiorScrollablesGetter?.call();
+    if (scrollables != null) {
+      for (final s in scrollables) {
+        if (!s.mounted) continue;
+        final ro = s.context.findRenderObject();
+        if (ro is! RenderBox || !ro.attached || !ro.hasSize) continue;
+        final tl = ro.localToGlobal(Offset.zero);
+        if (!tl.dx.isFinite || !tl.dy.isFinite) continue;
+        final rect = tl & ro.size;
+        clip = clip == null ? rect : clip.intersect(rect);
+      }
+    }
+    return clip;
+  }
+
   /// 选区为空 / collapsed / 无内容时返回 null。
-  SelectionData? export(DocumentSelection? selection) {
+  ///
+  /// [scopedScrollable] 与 [scopedCompensation] 用于内部滚动容器（如表格横滚、
+  /// 代码块横/纵滚）滚动帧内的滞后补偿：仅对落在该容器内的块平移补偿量，
+  /// 不误伤容器外部的选区块。
+  SelectionData? export(
+    DocumentSelection? selection, {
+    ScrollableState? scopedScrollable,
+    Offset scopedCompensation = Offset.zero,
+  }) {
     if (selection == null || selection.isCollapsed) return null;
 
     final ranges = expandSelection(registry, selection);
@@ -46,21 +101,33 @@ class SelectionExporter {
     //    外接框 / toolbar 定位崩。
     final globalRects = <Rect>[];
     for (final r in ranges) {
-      final g = registry.byId(r.id)?.geometry;
-      if (g == null) continue;
+      final handle = registry.byId(r.id);
+      final g = handle?.geometry;
+      if (handle == null || g == null) continue;
+      final comp = (scopedScrollable != null &&
+              scopedCompensation != Offset.zero &&
+              _handleInScrollable(handle, scopedScrollable))
+          ? scopedCompensation
+          : Offset.zero;
+      final clip = _interiorClipRectForHandle(handle);
       final boxes = g.getBoxesForSelection(
         TextSelection(baseOffset: r.start, extentOffset: r.end),
       );
       for (final b in boxes) {
-        final tl = g.renderBox.localToGlobal(Offset(b.left, b.top));
-        final br = g.renderBox.localToGlobal(Offset(b.right, b.bottom));
+        final tl = g.renderBox.localToGlobal(Offset(b.left, b.top)) - comp;
+        final br = g.renderBox.localToGlobal(Offset(b.right, b.bottom)) - comp;
         if (!tl.dx.isFinite ||
             !tl.dy.isFinite ||
             !br.dx.isFinite ||
             !br.dy.isFinite) {
           continue;
         }
-        globalRects.add(Rect.fromPoints(tl, br));
+        var rect = Rect.fromPoints(tl, br);
+        if (clip != null) {
+          rect = rect.intersect(clip);
+          if (rect.width <= 0 || rect.height <= 0) continue;
+        }
+        globalRects.add(rect);
       }
     }
     final bounds = globalRects.isEmpty
@@ -95,13 +162,15 @@ class SelectionExporter {
     final offset = start ? range.start : range.end - 1;
     final objectEdge = range.projection.entries.any(
       (e) =>
-          (e.kind == ProjectionKind.image ||
-              e.kind == ProjectionKind.blockObject) &&
+          e.isAtomic &&
+          e.renderLen > 0 &&
           offset >= e.renderStart &&
           offset < e.renderEnd,
     );
-    // Drag handles compensate by half a text line, never half an image height.
-    return objectEdge ? height.clamp(0, 32) : height;
+    // 拖拽手柄的半行补偿按普通文字行高计算，不被图片或块级对象高度撑大。
+    return objectEdge
+        ? height.clamp(0, SelectionHitTester.maxObjectCaretHeight)
+        : height;
   }
 
   /// 按文档序返回选区两端点的 DocumentPosition(拖手柄时固定一端、动另一端)。
@@ -157,6 +226,7 @@ class SelectionExporter {
       final gp = g.renderBox.localToGlobal(Offset(fb.left, fb.bottom));
       if (!gp.dx.isFinite || !gp.dy.isFinite) continue; // 离屏保活块 NaN → 跳过
       startAnchor = _BoxAnchor(
+        blockId: r.id,
         global: gp,
         lineHeight: _anchorHeight(r, fb.bottom - fb.top, start: true),
       );
@@ -176,6 +246,7 @@ class SelectionExporter {
       final gp = g.renderBox.localToGlobal(Offset(lb.right, lb.bottom));
       if (!gp.dx.isFinite || !gp.dy.isFinite) continue; // 离屏保活块 NaN → 跳过
       endAnchor = _BoxAnchor(
+        blockId: r.id,
         global: gp,
         lineHeight: _anchorHeight(r, lb.bottom - lb.top, start: false),
       );
@@ -189,13 +260,20 @@ class SelectionExporter {
       end: endAnchor.global,
       startLineHeight: startAnchor.lineHeight,
       endLineHeight: endAnchor.lineHeight,
+      startBlockId: startAnchor.blockId,
+      endBlockId: endAnchor.blockId,
     );
   }
 }
 
-/// 单个 box 锚点(全局点 + 行高)。
+/// 单个 box 锚点(所属块 + 全局点 + 行高)。
 class _BoxAnchor {
-  const _BoxAnchor({required this.global, required this.lineHeight});
+  const _BoxAnchor({
+    required this.blockId,
+    required this.global,
+    required this.lineHeight,
+  });
+  final SelectableBlockId blockId;
   final Offset global;
   final double lineHeight;
 }
@@ -207,6 +285,8 @@ class SelectionEndpoints {
     required this.end,
     required this.startLineHeight,
     required this.endLineHeight,
+    this.startBlockId,
+    this.endBlockId,
   });
 
   /// 选区视觉起点(首 box 左下角,全局)。
@@ -217,4 +297,10 @@ class SelectionEndpoints {
 
   final double startLineHeight;
   final double endLineHeight;
+
+  /// 视觉起点所属块（用于内部滚动容器裁剪与定向滞后补偿）。
+  final SelectableBlockId? startBlockId;
+
+  /// 视觉终点所属块（用于内部滚动容器裁剪与定向滞后补偿）。
+  final SelectableBlockId? endBlockId;
 }

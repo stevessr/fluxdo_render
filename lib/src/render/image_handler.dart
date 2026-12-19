@@ -116,14 +116,22 @@ typedef ImageGridBuilder = Widget? Function(
 /// 淡入淡出+圆角插值),消除「裁剪图↔完整图」的开合跳变;普通文档流
 /// 图(contain 无裁切)读不到本标记,行为不变。
 class GridTileScope extends InheritedWidget {
-  const GridTileScope({super.key, required super.child});
+  const GridTileScope({
+    super.key,
+    this.deferLoading = false,
+    required super.child,
+  });
+
+  /// 长网格中远离视口的格子仍有完整尺寸，宿主可以只挂载定位用的占位。
+  final bool deferLoading;
 
   /// 当前 context 是否处于网格瓦片内
   static bool of(BuildContext context) =>
       context.getInheritedWidgetOfExactType<GridTileScope>() != null;
 
   @override
-  bool updateShouldNotify(GridTileScope oldWidget) => false;
+  bool updateShouldNotify(GridTileScope oldWidget) =>
+      deferLoading != oldWidget.deferLoading;
 }
 /// 链接内图片作用域 —— `<a href><img></a>`(非 lightbox)形态,
 /// flattener、网格和宿主轮播用它包住 imageContentBuilder 的产物,

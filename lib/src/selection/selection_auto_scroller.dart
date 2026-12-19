@@ -19,6 +19,9 @@ class SelectionEdgeAutoScroller {
   SelectionEdgeAutoScroller({
     required this.registry,
     this.outerScrollable,
+    this.outerViewportInsetsGetter,
+    this.outerEdgeExtent = 64.0,
+    this.interiorEdgeExtent = 30.0,
     this.onScrolled,
     this.velocityScalar = 30,
   });
@@ -28,6 +31,15 @@ class SelectionEdgeAutoScroller {
   /// 外层(页面级)Scrollable;可为 null(无滚动容器的场景,如用户卡 bio)。
   /// 祖先变化时由调用方更新。
   ScrollableState? outerScrollable;
+
+  /// 可选的外层滚动容器遮挡内边距推导(扣除悬浮底栏/系统安全区/软键盘)。
+  final EdgeInsets Function(Rect viewportGlobalRect)? outerViewportInsetsGetter;
+
+  /// 外层滚动容器单侧边缘自动滚触发带宽度。
+  final double outerEdgeExtent;
+
+  /// 块内滚动器(如代码块横滚)单侧边缘自动滚触发带宽度。
+  final double interiorEdgeExtent;
 
   /// 任一滚动器滚动一步后回调 —— 调用方在此按钉住的指针位置重新命中/扩选。
   final VoidCallback? onScrolled;
@@ -46,11 +58,11 @@ class SelectionEdgeAutoScroller {
     final driven = <ScrollableState>{};
     final outer = outerScrollable;
     if (outer != null && outer.mounted) {
-      _drive(outer, global);
+      _drive(outer, global, isOuter: true);
       driven.add(outer);
     }
     // 内部滚动器:仅拖拽点落在(或贴近)该块可视区时驱动。inflate 24:
-    // 托柄拖拽点/手指略出块边缘时仍能触发(与 60px 触发带同数量级)。
+    // 托柄拖拽点/手指略出块边缘时仍能触发。
     for (final h in registry.liveHandles) {
       final getter = h.interiorScrollablesGetter;
       if (getter == null) continue;
@@ -58,7 +70,7 @@ class SelectionEdgeAutoScroller {
       if (rect == null || !rect.inflate(24).contains(global)) continue;
       for (final s in getter()) {
         if (!s.mounted || driven.contains(s)) continue;
-        _drive(s, global);
+        _drive(s, global, isOuter: false);
         driven.add(s);
       }
     }
@@ -78,13 +90,180 @@ class SelectionEdgeAutoScroller {
   /// 静止在边缘时不会再有 move 事件重新触发。SDK ReorderableList 同款回路:
   /// onScrollViewScrolled → 再次 startAutoScrollIfNecessary,持续滚到头。
   void _onScrolledInternal() {
-    final g = _lastGlobal;
-    if (g == null) return; // 已 stop,不再续滚(防 stop 后回调重启滚动)
+    if (_lastGlobal == null) return; // 已 stop,不再续滚(防 stop 后回调重启滚动)
     onScrolled?.call();
-    update(g);
+    final next = _lastGlobal;
+    if (next == null) return;
+    update(next);
   }
 
-  void _drive(ScrollableState s, Offset global) {
+  /// 当滚动方向已露出本选区作用域的首/末内容时，在外层视口边缘保留的呼吸留白。
+  /// 保证首/末行文字完整露在顶栏/底栏之外后再停滚，且绝不越界滚进相邻楼层。
+  static const double _kScopeEdgePadding = 12.0;
+
+  /// 计算本选区作用域当前已挂载可见块在纵轴的边界与分块范围。
+  /// 返回 null 表示当前无任何有效可见块（如整帖已离开视口）。
+  ({
+    int minChunkIndex,
+    int maxChunkIndex,
+    double headTop,
+    double tailBottom,
+  })? _verticalScopeBounds() {
+    int? minChunk;
+    int? maxChunk;
+    double headTop = double.infinity;
+    double tailBottom = double.negativeInfinity;
+
+    for (final handle in registry.liveHandles) {
+      final rect = handle.globalRect();
+      if (rect == null || rect.isEmpty) continue;
+      final ci = handle.id.chunkIndex;
+      if (minChunk == null || ci < minChunk) {
+        minChunk = ci;
+        headTop = rect.top;
+      } else if (ci == minChunk && rect.top < headTop) {
+        headTop = rect.top;
+      }
+      if (maxChunk == null || ci > maxChunk) {
+        maxChunk = ci;
+        tailBottom = rect.bottom;
+      } else if (ci == maxChunk && rect.bottom > tailBottom) {
+        tailBottom = rect.bottom;
+      }
+    }
+
+    if (minChunk == null || maxChunk == null) return null;
+    return (
+      minChunkIndex: minChunk,
+      maxChunkIndex: maxChunk,
+      headTop: headTop,
+      tailBottom: tailBottom,
+    );
+  }
+
+  /// 按当前选区作用域的真实纵轴内容边界限位，防止本帖已完全滚进视口后
+  /// 仍继续向下/向上滚动到相邻楼层。返回 <= 0 表示已到头应停止滚动。
+  double _clampOverByVerticalScope({
+    required double over,
+    required bool towardStart,
+    required double effectiveStart,
+    required double effectiveEnd,
+  }) {
+    final bounds = _verticalScopeBounds();
+    if (bounds == null) return 0.0;
+    final padding = math.min(
+      _kScopeEdgePadding,
+      math.max(0.0, (effectiveEnd - effectiveStart) / 4.0),
+    );
+
+    if (towardStart) {
+      if (bounds.minChunkIndex > 0) {
+        return bounds.headTop > effectiveEnd ? 0.0 : over;
+      }
+      final remaining = (effectiveStart + padding) - bounds.headTop;
+      if (remaining <= 0.0) return 0.0;
+      return math.min(over, remaining);
+    } else {
+      final totalChunks = registry.chunkCount;
+      final hasMoreTailChunks =
+          totalChunks != null && bounds.maxChunkIndex < totalChunks - 1;
+      if (hasMoreTailChunks) {
+        return bounds.tailBottom < effectiveStart ? 0.0 : over;
+      }
+      final remaining = bounds.tailBottom - (effectiveEnd - padding);
+      if (remaining <= 0.0) return 0.0;
+      return math.min(over, remaining);
+    }
+  }
+
+  void _drive(ScrollableState s, Offset global, {required bool isOuter}) {
+    final box = s.context.findRenderObject();
+    if (box is! RenderBox || !box.attached || !box.hasSize) {
+      _scrollers[s]?.stopAutoScroll();
+      return;
+    }
+    final globalRect = MatrixUtils.transformRect(
+      box.getTransformTo(null),
+      Offset.zero & box.size,
+    );
+    if (globalRect.width < 1.0 || globalRect.height < 1.0) {
+      _scrollers[s]?.stopAutoScroll();
+      return;
+    }
+
+    final insets = isOuter
+        ? (outerViewportInsetsGetter?.call(globalRect) ?? EdgeInsets.zero)
+        : EdgeInsets.zero;
+    final axis = axisDirectionToAxis(s.axisDirection);
+    final effectiveStart = axis == Axis.horizontal
+        ? globalRect.left + insets.left
+        : globalRect.top + insets.top;
+    final effectiveEnd = axis == Axis.horizontal
+        ? globalRect.right - insets.right
+        : globalRect.bottom - insets.bottom;
+    final visibleSpan = effectiveEnd - effectiveStart;
+    if (visibleSpan <= 2.0) {
+      _scrollers[s]?.stopAutoScroll();
+      return;
+    }
+
+    final edgeExtent = isOuter ? outerEdgeExtent : interiorEdgeExtent;
+    final zone = math.min(edgeExtent, (visibleSpan - 2.0) / 2.0);
+    final startTrigger = effectiveStart + zone;
+    final endTrigger = effectiveEnd - zone;
+    final coord = axis == Axis.horizontal ? global.dx : global.dy;
+
+    // 按非对称有效视口推导单侧穿透深度,构造 1×1 目标矩形喂给
+    // EdgeDraggingAutoScroller:既精准扣除悬浮底栏/安全区,又保证目标尺寸
+    // 恒小于滚动视口(不会触发 EdgeDraggingAutoScroller 的尺寸断言)。
+    Rect? target;
+    if (coord < startTrigger) {
+      var over = startTrigger - coord;
+      if (isOuter && axis == Axis.vertical) {
+        over = _clampOverByVerticalScope(
+          over: over,
+          towardStart: true,
+          effectiveStart: effectiveStart,
+          effectiveEnd: effectiveEnd,
+        );
+      }
+      if (over > 0.0) {
+        target = axis == Axis.horizontal
+            ? Rect.fromLTWH(globalRect.left - over, globalRect.center.dy, 1, 1)
+            : Rect.fromLTWH(globalRect.center.dx, globalRect.top - over, 1, 1);
+      }
+    } else if (coord > endTrigger) {
+      var over = coord - endTrigger;
+      if (isOuter && axis == Axis.vertical) {
+        over = _clampOverByVerticalScope(
+          over: over,
+          towardStart: false,
+          effectiveStart: effectiveStart,
+          effectiveEnd: effectiveEnd,
+        );
+      }
+      if (over > 0.0) {
+        target = axis == Axis.horizontal
+            ? Rect.fromLTWH(
+                globalRect.right + over - 1,
+                globalRect.center.dy,
+                1,
+                1,
+              )
+            : Rect.fromLTWH(
+                globalRect.center.dx,
+                globalRect.bottom + over - 1,
+                1,
+                1,
+              );
+      }
+    }
+
+    if (target == null) {
+      _scrollers[s]?.stopAutoScroll();
+      return;
+    }
+
     final scroller = _scrollers.putIfAbsent(
       s,
       () => EdgeDraggingAutoScroller(
@@ -93,19 +272,6 @@ class SelectionEdgeAutoScroller {
         velocityScalar: velocityScalar,
       ),
     );
-    // 触发带按该滚动器的轴向展开(60 → 距边缘约 30px 即触发,比 1px 命中
-    // 边缘更跟手),但夹到不超过滚动器视口尺寸(EdgeDraggingAutoScroller
-    // assert:dragTarget 不得大于 scrollable;代码块视口可矮于 60);另一轴
-    // 给 1px,避免误触发交叉轴。
-    final box = s.context.findRenderObject();
-    final viewport = (box is RenderBox && box.hasSize) ? box.size : null;
-    final axis = axisDirectionToAxis(s.axisDirection);
-    final band = axis == Axis.horizontal
-        ? math.min(60.0, math.max(1.0, (viewport?.width ?? 60) - 1))
-        : math.min(60.0, math.max(1.0, (viewport?.height ?? 60) - 1));
-    final target = axis == Axis.horizontal
-        ? Rect.fromCenter(center: global, width: band, height: 1)
-        : Rect.fromCenter(center: global, width: 1, height: band);
     scroller.startAutoScrollIfNecessary(target);
   }
 

@@ -12,6 +12,8 @@
 /// 把渲染选区区间翻译成逻辑文本。
 library;
 
+import 'dart:ui' show TextRange;
+
 import 'package:flutter/foundation.dart';
 
 import '../flatten/soft_break.dart' show kSoftBreakChar;
@@ -27,9 +29,18 @@ enum ProjectionKind {
   /// —— 不属于内容,复制/引用/编辑坐标全不带出,光标不停在内部)。
   editingDelimiter,
 
+  /// IR 模式未命中光标的隐藏定界符(HiddenSyntaxRun):渲染占 0 字符
+  /// (不进入 TextPainter),内容空间占 rawText.length 源宽度(供
+  /// contentOffsetForRender / renderOffsetForContent 双向换算),
+  /// project() 复制/引用投影恒输出空串。
+  hiddenSyntax,
+
   /// 行内代码两侧注入的 NBSP 粘性内边距(见 kInlineCodePadChar)。
   /// 渲染占 1 字符、逻辑投影恒为空串(不属于内容,复制/引用不带出)。
   codePad,
+
+  /// 按键留白、换行点和连接符只参与排版，复制、引用和编辑时均为零宽。
+  keycapPad,
   emoji,
 
   /// WidgetSpan 版 mention(带状态 emoji 时仍走此路径):原子占位。
@@ -58,6 +69,9 @@ enum ProjectionKind {
   styledAtom,
   footnote,
   localDate,
+
+  /// 任务复选框，复制时输出 Markdown 标记。
+  checklist,
   clickCount,
 
   /// 附件链接文件名前注入的下载图标 WidgetSpan:渲染占 1 ￼、逻辑投影
@@ -111,8 +125,9 @@ class ProjectionEntry {
 /// 一个段落(一个 RenderParagraph)的完整映射表。
 @immutable
 class RenderTextProjection {
-  RenderTextProjection(List<ProjectionEntry> entries)
+  RenderTextProjection(List<ProjectionEntry> entries, {List<TextRange>? keycaps})
     : entries = List.unmodifiable(entries),
+      keycaps = keycaps == null ? const [] : List.unmodifiable(keycaps),
       renderLength = entries.isEmpty ? 0 : entries.last.renderEnd;
 
   /// 按 renderStart 升序、连续覆盖整段(无空洞、无重叠)。
@@ -121,15 +136,15 @@ class RenderTextProjection {
   /// 总渲染长度,应 == RenderParagraph.text.toPlainText().length。
   final int renderLength;
 
-  /// 本段是否含行内代码区间。供 SelectableTextBox 决定是否挂灰底
-  /// painter —— 绝大多数段落无行内代码,不挂即省一个 RenderCustomPaint
-  /// 与其每次重录制的空跑 paint。entries 量级为段内 run 数,any 短路。
-  bool get hasInlineCode =>
-      entries.any((e) => e.kind == ProjectionKind.inlineCode);
+  /// 每个按键的渲染区间（含留白）。子节点照常逐字投影，嵌套样式共用一个框。
+  final List<TextRange> keycaps;
 
-  /// 本段是否含 TextSpan 版 mention 区间(药丸底色由 painter 自绘)。
-  bool get hasSpanMention =>
-      entries.any((e) => e.kind == ProjectionKind.mentionText);
+  /// 这些背景需要从 RenderParagraph 读取实际字形位置，不能走缓存直绘。
+  late final bool hasInlineBackground =
+      keycaps.isNotEmpty ||
+      entries.any((e) =>
+          e.kind == ProjectionKind.inlineCode ||
+          e.kind == ProjectionKind.mentionText);
 
   static final RenderTextProjection empty = RenderTextProjection(const []);
 
@@ -155,6 +170,8 @@ class RenderTextProjection {
     for (final e in entries) {
       // 与 [start, end) 无交集 → 跳过。
       if (e.renderEnd <= start || e.renderStart >= end) continue;
+      // 隐藏定界符在渲染层占 0 字符，纯文本复制/引用绝不带出。
+      if (e.kind == ProjectionKind.hiddenSyntax) continue;
 
       if (e.isAtomic) {
         // ￼ 原子:相交即整条。
@@ -179,9 +196,13 @@ class RenderTextProjection {
   /// 整段逻辑文本(渲染全区间投影)。
   String projectAll() => project(0, renderLength);
 
-  /// 整段逻辑文本长度(所有 entry 的 logicalText 长度和,**含**软换行 ZWSP)。
-  int get logicalLength =>
-      entries.fold(0, (sum, e) => sum + e.logicalText.length);
+  /// 整段逻辑文本长度(所有可见 entry 的 logicalText 长度和,**含**软换行 ZWSP，
+  /// 不计 [ProjectionKind.hiddenSyntax] 的隐藏定界符)。
+  int get logicalLength => entries.fold(
+    0,
+    (sum, e) =>
+        sum + (e.kind == ProjectionKind.hiddenSyntax ? 0 : e.logicalText.length),
+  );
 
   // -------------------------------------------------------------------
   // 内容空间 ↔ 渲染空间(编辑器坐标换算,src/editor)
@@ -211,6 +232,7 @@ class RenderTextProjection {
     ProjectionKind.hashtag ||
     ProjectionKind.emoji ||
     ProjectionKind.mention ||
+    ProjectionKind.checklist ||
     ProjectionKind.localDate ||
     ProjectionKind.image ||
     ProjectionKind.blockObject => 1,
@@ -222,6 +244,8 @@ class RenderTextProjection {
     ProjectionKind.mentionText => 1,
     // 药丸内边距:同 codePad,不属于内容,光标不停。
     ProjectionKind.mentionPad => 0,
+    // IR 隐藏语法定界符：渲染宽 0，内容空间按原始定界符字面长度计。
+    ProjectionKind.hiddenSyntax => e.logicalText.length,
     // sup/sub 原子:渲染 1 个 ￼,内容空间是子文本全长(编辑模型里
     // sup/sub 是普通 mark,逐字可编辑)。ZWSP 软换行点剔除。
     ProjectionKind.styledAtom => _contentLenOf(e.logicalText),
@@ -237,7 +261,9 @@ class RenderTextProjection {
   /// 渲染字符各算 1 格内容宽,mention 之后的所有点击落点全部右偏
   /// (真机症状:点在 mention 后面的字上,光标落到十来个字符开外)。
   static bool _contentAtomic(ProjectionEntry e) =>
-      e.isAtomic || e.kind == ProjectionKind.mentionText;
+      e.isAtomic ||
+      e.kind == ProjectionKind.mentionText ||
+      e.kind == ProjectionKind.hiddenSyntax;
 
   /// 内容空间总长度。
   int get contentLength => entries.fold(0, (n, e) => n + _contentLenOfEntry(e));
@@ -317,7 +343,14 @@ class RenderTextProjection {
     final target = renderOffset.clamp(0, renderLength);
     var content = 0;
     for (final e in entries) {
-      if (target <= e.renderStart) return content;
+      // 位于段尾（renderStart == renderLength > 0）的零宽隐藏定界符在命中段尾时
+      // 计入源长度，确保点击/选到段尾能完整覆盖尾定界符且
+      // contentOffsetForRender(renderLength) == contentLength。
+      final trailingHiddenAtEnd = e.kind == ProjectionKind.hiddenSyntax &&
+          renderLength > 0 &&
+          target == renderLength &&
+          e.renderStart == renderLength;
+      if (target <= e.renderStart && !trailingHiddenAtEnd) return content;
       final entryContentLen = _contentLenOfEntry(e);
       if (_contentAtomic(e)) {
         if (target < e.renderEnd) return content + entryContentLen;

@@ -236,10 +236,19 @@ void main() {
       documentBinding: binding,
     );
     state.mode = EditorMode.ir;
+    final revBefore = state.docRevision;
+    final callsBefore = binding.calls;
     state.updateSelection(
       const EditorSelection.collapsed(EditorPosition(blockId: 'a', offset: 2)),
     );
-    expect(state.textBlockById('a')!.content.text, '**bold**');
+    // 混合路线 B'：纯移光标进入 IR 格式仅派生活跃源缓冲，L1 权威块、docRevision 与绑定零改写。
+    expect(state.textBlockById('a')!.content.text, 'bold');
+    expect(
+      state.displayBlockFor(state.textBlockById('a')!).content.text,
+      '**bold**',
+    );
+    expect(state.docRevision, revBefore);
+    expect(binding.calls, callsBefore);
     final normalized = state.documentBindingState! as List<EditorBlock>;
     expect((normalized.single as TextBlock).content.text, 'bold');
     expect(

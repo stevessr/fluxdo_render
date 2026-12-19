@@ -21,13 +21,17 @@
 /// - ClickCountRun → `''`(注入的,cooked 没有,必须排除)
 library;
 
-import '../node/inline_node.dart';
+import 'dart:ui' show TextRange;
+
+import '../flatten/keycap.dart';
 import '../flatten/soft_break.dart';
+import '../node/inline_node.dart';
 import 'projection.dart';
 
 /// 把 inline 节点列表构建成映射表。根 span 的渲染偏移从 0 开始。
 RenderTextProjection buildInlineProjection(List<InlineNode> inlines) {
   final entries = <ProjectionEntry>[];
+  List<TextRange>? keycaps;
   var cursor = 0;
 
   void addText(String text, ProjectionKind kind) {
@@ -64,16 +68,31 @@ RenderTextProjection buildInlineProjection(List<InlineNode> inlines) {
   void walk(List<InlineNode> nodes) {
     for (final node in nodes) {
       switch (node) {
-        // 必须排在 TextRun 之前(子类,switch 按序匹配):渲染占
-        // text.length 个字符、逻辑投影空串(零内容宽,同 codePad ——
+        // 必须排在 TextRun 之前(子类,switch 按序匹配):
+        // IR 隐藏定界符不占渲染宽度(renderLen = 0)，仅保留原始定界符源长度
+        // 供双向源坐标换算，project() 恒输出空串。
+        case HiddenSyntaxRun(:final rawText):
+          if (rawText.isNotEmpty) {
+            entries.add(
+              ProjectionEntry(
+                renderStart: cursor,
+                renderLen: 0,
+                logicalText: rawText,
+                kind: ProjectionKind.hiddenSyntax,
+              ),
+            );
+          }
+        // 渲染占 text.length 个字符、逻辑投影空串(零内容宽,同 codePad ——
         // 复制/编辑坐标不带出,光标进不了定界符内部)。
-        case EditingDelimiterRun(:final text):
+        case EditingDelimiterRun(:final text) || KeycapPad(:final text):
           entries.add(
             ProjectionEntry(
               renderStart: cursor,
               renderLen: text.length,
               logicalText: '',
-              kind: ProjectionKind.editingDelimiter,
+              kind: node is KeycapPad
+                  ? ProjectionKind.keycapPad
+                  : ProjectionKind.editingDelimiter,
             ),
           );
           cursor += text.length;
@@ -100,6 +119,13 @@ RenderTextProjection buildInlineProjection(List<InlineNode> inlines) {
           // 编辑坐标换算按字符走位溢出到邻接条目(光标错位)、复制部分
           // 选区截半丢字。
           switch (kind) {
+            case InlineStyleKind.kbd:
+              final content = keycapInlines(children);
+              final start = cursor;
+              walk(content ?? children);
+              if (content != null) {
+                (keycaps ??= []).add(TextRange(start: start, end: cursor));
+              }
             case InlineStyleKind.superscript:
             case InlineStyleKind.subscript:
               addPlaceholder(
@@ -157,6 +183,9 @@ RenderTextProjection buildInlineProjection(List<InlineNode> inlines) {
           addPlaceholder(concatLogical(children), ProjectionKind.spoiler);
         case FootnoteRefRun(:final number):
           addPlaceholder(number, ProjectionKind.footnote);
+        case ChecklistRun(:final markdown):
+          // 原始 HTML 中复选框为空，引用定位时跳过，仅复制时补回标记。
+          addPlaceholder('', ProjectionKind.checklist, copyText: markdown);
         case LocalDateRun(:final fallbackText):
           addPlaceholder(fallbackText, ProjectionKind.localDate);
         case ClickCountRun():
@@ -172,5 +201,5 @@ RenderTextProjection buildInlineProjection(List<InlineNode> inlines) {
   }
 
   walk(inlines);
-  return RenderTextProjection(entries);
+  return RenderTextProjection(entries, keycaps: keycaps);
 }

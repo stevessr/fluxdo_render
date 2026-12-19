@@ -90,12 +90,17 @@ void main() {
       ),
     )])..mode = EditorMode.ir;
     addTearDown(state.dispose);
+    final revBefore = state.docRevision;
     state.updateSelection(const EditorSelection.collapsed(
       EditorPosition(blockId: 'e_0', offset: url.length + 3),
     ));
-    final content = (state.blocks.single as TextBlock).content;
-    expect(content.text, '$url **bold**');
-    expect(content.marks.single.attr, 'https://github.com/%5C');
+    final l1 = (state.blocks.single as TextBlock).content;
+    final display =
+        state.displayBlockFor(state.blocks.single as TextBlock).content;
+    expect(l1.text, '$url bold', reason: '纯移光标不改写 L1 权威块');
+    expect(state.docRevision, revBefore);
+    expect(display.text, '$url **bold**');
+    expect(display.marks.single.attr, 'https://github.com/%5C');
   });
 
   test('解码后的显式链接标题不能误判为自动链接', () {

@@ -13,19 +13,33 @@ library;
 
 import 'package:material_ui/material_ui.dart';
 
+class _MagnifierInfoNotifier extends ValueNotifier<MagnifierInfo> {
+  _MagnifierInfoNotifier(super.value);
+
+  /// 值相等时显式重新派发通知，交由平台放大镜组件按自身几何阈值决定是否显示。
+  void refresh() => notifyListeners();
+}
+
 class SelectionMagnifier {
-  SelectionMagnifier(this.context);
+  SelectionMagnifier(this.context, {TextMagnifierConfiguration? configuration})
+    : _configuration = configuration;
 
   final BuildContext context;
+  final TextMagnifierConfiguration? _configuration;
 
   final MagnifierController _controller = MagnifierController();
 
   /// 平台放大镜自己监听它重定位(TextMagnifier/CupertinoTextMagnifier 内部
   /// addListener),show 后每帧只需更新 value,零重插。
-  final ValueNotifier<MagnifierInfo> _info =
-      ValueNotifier<MagnifierInfo>(MagnifierInfo.empty);
+  final _MagnifierInfoNotifier _info =
+      _MagnifierInfoNotifier(MagnifierInfo.empty);
 
-  bool get isShowing => _controller.overlayEntry != null;
+  bool _disposed = false;
+  bool _hiding = false;
+  int _lifecycleToken = 0;
+
+  bool get isShowing => !_disposed && _controller.overlayEntry != null;
+  bool get isDisposed => _disposed;
 
   /// 显示/更新放大镜。
   ///
@@ -44,31 +58,88 @@ class SelectionMagnifier {
     required Rect fieldBounds,
     OverlayEntry? below,
   }) {
-    _info.value = MagnifierInfo(
+    if (_disposed || !context.mounted) return;
+    final wasHiding = _hiding;
+    _lifecycleToken++;
+    _hiding = false;
+
+    final nextInfo = MagnifierInfo(
       globalGesturePosition: gestureGlobal,
       caretRect: caretRect,
       currentLineBoundaries: currentLineBoundaries,
       fieldBounds: fieldBounds,
     );
-    if (_controller.overlayEntry != null) return; // 已在 overlay,listener 自更
+    final unchanged = _info.value == nextInfo;
+    _info.value = nextInfo;
+    if (_controller.overlayEntry != null) {
+      // 若镜体仍在 overlay 且此前由 hide() 进入退出动画，同时新旧 info 相等
+      // 导致 ValueNotifier 未通知镜体，则显式派发通知，由平台放大镜组件自己按
+      // 几何阈值（如 iOS 48dp 越界自动隐藏）决定是否恢复显示，绝不绕过阈值强拉。
+      if (wasHiding && unchanged) {
+        _info.refresh();
+      }
+      return;
+    }
+
+    if (Overlay.maybeOf(context, rootOverlay: true) == null) return;
+
+    // 统一读取同一份放大镜配置（支持自定义覆盖 shouldDisplayHandlesInMagnifier）。
+    final config =
+        _configuration ?? TextMagnifier.adaptiveMagnifierConfiguration;
 
     // 按平台构建;桌面返回 null → 不显示(对齐 SDK showMagnifier 的预构建判空)。
-    final magnifier = TextMagnifier.adaptiveMagnifierConfiguration
-        .magnifierBuilder(context, _controller, _info);
+    final magnifier = config.magnifierBuilder(context, _controller, _info);
     if (magnifier == null) return;
 
     _controller.show(
       context: context,
-      below: TextMagnifier
-              .adaptiveMagnifierConfiguration.shouldDisplayHandlesInMagnifier
-          ? null
-          : below,
+      below: config.shouldDisplayHandlesInMagnifier ? null : below,
       builder: (_) => magnifier,
     );
   }
 
+  /// 暂时隐藏放大镜（可复用，供失焦/拖动结束/`deactivate` 后再次显示）。
   void hide() {
-    if (_controller.overlayEntry == null) return;
-    _controller.hide();
+    if (_disposed || _controller.overlayEntry == null) return;
+    if (_hiding) return;
+    final token = ++_lifecycleToken;
+    // 无退出动画控制器（Android，或 iOS 首次 pump 前尚未挂载）：同步摘除并释放。
+    if (_controller.animationController == null) {
+      _removeOverlaySynchronously();
+      return;
+    }
+    _hiding = true;
+    final entry = _controller.overlayEntry;
+    _controller.hide(removeFromOverlay: false).then((_) {
+      if (_disposed ||
+          _lifecycleToken != token ||
+          !identical(_controller.overlayEntry, entry)) {
+        return;
+      }
+      _hiding = false;
+      _removeOverlaySynchronously();
+    });
+  }
+
+  /// 终态销毁放大镜：立即同步摘除活跃的 OverlayEntry（不等待退场动画），
+  /// 释放内部 [_info] 通知器并阻断后续迟到调用。重复调用幂等安全。
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _hiding = false;
+    _lifecycleToken++;
+    _removeOverlaySynchronously();
+    _info.dispose();
+  }
+
+  /// 通过清空 [MagnifierController.animationController] 走公开的同步摘除路径，
+  /// 确保 0 悬空窗口、释放 OverlayEntry 且停止在途退出动画。
+  void _removeOverlaySynchronously() {
+    final anim = _controller.animationController;
+    _controller.animationController = null;
+    anim?.stop(canceled: true);
+    if (_controller.overlayEntry != null) {
+      _controller.hide();
+    }
   }
 }

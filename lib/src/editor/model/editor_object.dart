@@ -130,11 +130,11 @@ class ResolvedEditorObject {
     ),
   };
 
-  List<ContainerFrame> get parentFrames => switch (block) {
-    TextBlock(:final containers) =>
-      frameDepth == null ? containers : containers.take(frameDepth!).toList(),
-    _ => const [],
-  };
+  List<ContainerFrame> get containers => block.containers;
+
+  List<ContainerFrame> get parentFrames => frameDepth == null
+      ? block.containers
+      : block.containers.take(frameDepth!).toList();
 
   List<EditorBlock> get fragment {
     if (image != null) {
@@ -148,6 +148,12 @@ class ResolvedEditorObject {
     return [
       for (final block in blocks)
         if (block is TextBlock)
+          block.copyWith(
+            containers: frameDepth == null
+                ? const []
+                : block.containers.sublist(frameDepth!),
+          )
+        else if (block is IslandBlock)
           block.copyWith(
             containers: frameDepth == null
                 ? const []
@@ -196,10 +202,34 @@ ResolvedEditorObject? resolveEditorObject(
   final block = state.blocks[index];
   switch (target) {
     case EditorImageTarget(:final offset, :final src):
-      final image = block is TextBlock ? block.content.atoms[offset] : null;
+      if (block is! TextBlock) return null;
+      var resolvedOffset = offset;
+      var image = block.content.atoms[resolvedOffset];
+      if ((image is! ImageRun || image.src != src) &&
+          state.mode == EditorMode.ir) {
+        // IR 活跃源缓冲存在时，调用方可能传入 L2 源坐标；先在源缓冲确认图片身份再折算回 L1 坐标。
+        final display = state.displayBlockFor(block);
+        if (!identical(display, block)) {
+          final sourceAtom = display.content.atoms[offset];
+          if (sourceAtom is ImageRun && sourceAtom.src == src) {
+            final foldedOffset = state
+                .toFoldedPosition(
+                  EditorPosition(blockId: block.id, offset: offset),
+                )
+                .offset;
+            final l1Atom = block.content.atoms[foldedOffset];
+            if (l1Atom is ImageRun && l1Atom.src == src) {
+              resolvedOffset = foldedOffset;
+              image = l1Atom;
+            }
+          }
+        }
+      }
       if (image is! ImageRun || image.src != src) return null;
       return ResolvedEditorObject(
-        target: target,
+        target: resolvedOffset == offset
+            ? target
+            : EditorImageTarget(target.blockId, resolvedOffset, src),
         blocks: [block],
         start: index,
         end: index,
@@ -221,13 +251,11 @@ ResolvedEditorObject? resolveEditorObject(
         image: node.images[index],
       );
     case EditorContainerTarget(:final groupId):
-      if (block is! TextBlock) return null;
       final depth = block.containers.indexWhere(
         (frame) => frame.groupId == groupId,
       );
       if (depth < 0) return null;
       bool belongs(EditorBlock candidate) =>
-          candidate is TextBlock &&
           candidate.containers.length > depth &&
           listEquals(
             candidate.containers.take(depth + 1).toList(),
@@ -266,31 +294,108 @@ bool deleteEditorObject(EditorState state, EditorObjectTarget target) {
     case EditorGridImageTarget(:final index):
       return removeImageFromGrid(state, target.blockId, index);
     case EditorImageTarget():
-      state.updateSelection(object.selection);
-      state.deleteSelection();
+      // object.selection 恒为 L1 坐标；删除前先退出 IR 活跃源缓冲避免坐标失配。
+      state.runAtomicEdit(() {
+        state.flushIrActiveBlock();
+        state.updateSelection(object.selection);
+        state.deleteSelection();
+      });
     case EditorBlockTarget() || EditorContainerTarget():
-      final next = object.end + 1 < state.blocks.length
+      final parents = object.parentFrames;
+      final afterBlock = object.end + 1 < state.blocks.length
           ? state.blocks[object.end + 1]
-          : object.start > 0
+          : null;
+      final beforeBlock = object.start > 0
           ? state.blocks[object.start - 1]
           : null;
-      final empty = TextBlock(
-        id: state.nextBlockId(),
-        content: EditableTextContent.empty,
-      );
-      final replacement = next == null ? [empty] : <EditorBlock>[];
+
+      bool sharesParents(EditorBlock? candidate) =>
+          candidate != null &&
+          candidate.containers.length >= parents.length &&
+          listEquals(
+            candidate.containers.take(parents.length).toList(),
+            parents,
+          );
+
+      // 删除嵌套容器内的唯一子块/唯一子容器时，补留同父容器空段保留父容器外壳。
+      if (parents.isNotEmpty &&
+          !sharesParents(beforeBlock) &&
+          !sharesParents(afterBlock)) {
+        final empty = TextBlock(
+          id: state.nextBlockId(),
+          content: EditableTextContent.empty,
+          containers: parents,
+        );
+        state.replaceBlockRange(
+          object.start,
+          object.end,
+          [empty],
+          selection: EditorSelection.collapsed(
+            EditorPosition(blockId: empty.id, offset: 0),
+          ),
+        );
+        break;
+      }
+
+      if (afterBlock == null && beforeBlock == null) {
+        final empty = TextBlock(
+          id: state.nextBlockId(),
+          content: EditableTextContent.empty,
+        );
+        state.replaceBlockRange(
+          object.start,
+          object.end,
+          [empty],
+          selection: EditorSelection.collapsed(
+            EditorPosition(blockId: empty.id, offset: 0),
+          ),
+        );
+        break;
+      }
+
+      // 优先落回同容器上一文本块末尾，其次同容器下一文本块开头，再跨容器回退前/后文本块；
+      // 若紧邻均无文本段，绝不让折叠光标落入 IslandBlock，改为原地整选紧邻孤岛（P1-35）。
+      bool sameExactContainers(EditorBlock? candidate) =>
+          candidate != null && listEquals(candidate.containers, parents);
+
+      final EditorSelection nextSelection;
+      if (beforeBlock is TextBlock && sameExactContainers(beforeBlock)) {
+        nextSelection = EditorSelection.collapsed(
+          EditorPosition(
+            blockId: beforeBlock.id,
+            offset: beforeBlock.selectionLength,
+          ),
+        );
+      } else if (afterBlock is TextBlock && sameExactContainers(afterBlock)) {
+        nextSelection = EditorSelection.collapsed(
+          EditorPosition(blockId: afterBlock.id, offset: 0),
+        );
+      } else if (beforeBlock is TextBlock) {
+        nextSelection = EditorSelection.collapsed(
+          EditorPosition(
+            blockId: beforeBlock.id,
+            offset: beforeBlock.selectionLength,
+          ),
+        );
+      } else if (afterBlock is TextBlock) {
+        nextSelection = EditorSelection.collapsed(
+          EditorPosition(blockId: afterBlock.id, offset: 0),
+        );
+      } else {
+        final neighborIsland = (beforeBlock ?? afterBlock)!;
+        nextSelection = EditorSelection(
+          base: EditorPosition(blockId: neighborIsland.id, offset: 0),
+          extent: EditorPosition(
+            blockId: neighborIsland.id,
+            offset: neighborIsland.selectionLength,
+          ),
+        );
+      }
       state.replaceBlockRange(
         object.start,
         object.end,
-        replacement,
-        selection: EditorSelection.collapsed(
-          EditorPosition(
-            blockId: next?.id ?? empty.id,
-            offset: next == null || object.end + 1 < state.blocks.length
-                ? 0
-                : next.selectionLength,
-          ),
-        ),
+        const [],
+        selection: nextSelection,
       );
   }
   return true;
@@ -303,12 +408,15 @@ void placeCaretBesideEditorObject(
 }) {
   final object = resolveEditorObject(state, target);
   if (object == null) return;
-  if (target case EditorImageTarget(:final offset)) {
-    state.placeCaretBesideObject(
-      target.blockId,
-      atomOffset: offset,
-      after: after,
-    );
+  if (object.target case EditorImageTarget(:final offset)) {
+    state.runAtomicEdit(() {
+      state.flushIrActiveBlock();
+      state.placeCaretBesideObject(
+        target.blockId,
+        atomOffset: offset,
+        after: after,
+      );
+    });
     return;
   }
   final edge = after ? object.end : object.start;
@@ -348,9 +456,16 @@ bool unwrapEditorContainer(EditorState state, EditorContainerTarget target) {
   if (object == null) return false;
   state.replaceBlockRange(object.start, object.end, [
     for (final block in object.blocks)
-      (block as TextBlock).copyWith(
-        containers: [...block.containers]..removeAt(object.frameDepth!),
-      ),
+      if (block is TextBlock)
+        block.copyWith(
+          containers: [...block.containers]..removeAt(object.frameDepth!),
+        )
+      else if (block is IslandBlock)
+        block.copyWith(
+          containers: [...block.containers]..removeAt(object.frameDepth!),
+        )
+      else
+        block,
   ], selection: object.selection);
   return true;
 }

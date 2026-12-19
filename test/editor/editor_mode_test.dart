@@ -15,6 +15,7 @@ library;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fluxdo_render/editor.dart';
+import 'package:fluxdo_render/src/node/inline_node.dart' show HiddenSyntaxRun;
 
 EditorState makeState(
   EditableTextContent content, {
@@ -47,8 +48,7 @@ void main() {
     s.mode = EditorMode.ir;
     expect(notified, 1);
 
-    // ir 下光标进 mark = 物化态字面;切回 wysiwyg 必须全量收口折叠 ——
-    // wysiwyg 不再跑收口路径,滞留字面会被当普通文本序列化(转义毁格式)。
+    // ir 下光标进 mark 仅派生活跃块源缓冲（零写库）;切回 wysiwyg 自动收口并释放源缓冲。
     final s2 = makeState(
       EditableTextContent(
         text: 'bold',
@@ -56,17 +56,23 @@ void main() {
       ),
       mode: EditorMode.ir,
     );
+    final revBefore = s2.docRevision;
     caretAt(s2, 2);
-    expect(first(s2).content.text, '**bold**', reason: '进入物化');
-    expect(first(s2).content.marks, isEmpty);
+    expect(first(s2).content.text, 'bold', reason: '纯移光标不得改写 L1 权威块');
+    expect(first(s2).content.marks.single.kind, MarkKind.strong);
+    expect(s2.docRevision, revBefore);
+    expect(s2.displayBlockFor(first(s2)).content.text, '**bold**',
+        reason: '活跃块源缓冲展开为可编辑源语法');
     s2.mode = EditorMode.wysiwyg;
-    expect(first(s2).content.text, 'bold', reason: '切模式收口折叠');
+    expect(first(s2).content.text, 'bold', reason: '切模式保持折叠权威块');
+    expect(s2.displayBlockFor(first(s2)).content.text, 'bold',
+        reason: '切回 wysiwyg 后释放活跃源缓冲');
     expect(first(s2).content.marks.single.kind, MarkKind.strong);
   });
 
   for (final mode in EditorMode.values) {
-    group('两模式一致($mode):不可物化 mark(inlineCode)', () {
-      test('末端打字延伸(inclusive)、内部退格删字收缩,ir 不物化', () {
+    group('双模验证($mode):inlineCode 编辑闭环', () {
+      test('末端打字延伸、内部退格删字收缩，ir 经活跃块源视图安全展开', () {
         final s = makeState(
           EditableTextContent(
             text: 'a code b',
@@ -77,20 +83,35 @@ void main() {
           mode: mode,
         );
         caretAt(s, 4);
-        expect(first(s).content.text, 'a code b',
-            reason: 'inlineCode 不物化(投影显形兜底),两模式一致');
+        expect(first(s).content.text, 'a code b', reason: 'L1 权威块保持折叠');
         expect(first(s).content.marks.single.kind, MarkKind.inlineCode);
-        caretAt(s, 6);
-        s.insertText('X');
-        var c = first(s).content;
-        expect(c.text, 'a codeX b');
-        expect(c.marks.single.end, 7, reason: '代码尾打字 = 继续代码');
-        // 内部退格 = 删字收缩
-        caretAt(s, 6);
-        s.backspace();
-        c = first(s).content;
-        expect(c.text, 'a codX b');
-        expect(c.marks.single.end, 6);
+        if (mode == EditorMode.ir) {
+          // IR 混合路线 B' 下 inlineCode 在活跃源缓冲展开为 ``a `code` b``，
+          // 源偏移 7 位于闭反引号内侧末尾（``a `code|` b``）。
+          expect(s.displayBlockFor(first(s)).content.text, 'a `code` b');
+          caretAt(s, 7);
+          s.insertText('X');
+          var c = first(s).content;
+          expect(c.text, 'a codeX b');
+          expect(c.marks.single.end, 7, reason: '闭反引号内侧打字 = 继续代码');
+          caretAt(s, 7);
+          s.backspace();
+          c = first(s).content;
+          expect(c.text, 'a codX b');
+          expect(c.marks.single.end, 6);
+        } else {
+          caretAt(s, 6);
+          s.insertText('X');
+          var c = first(s).content;
+          expect(c.text, 'a codeX b');
+          expect(c.marks.single.end, 7, reason: '代码尾打字 = 继续代码');
+          // 内部退格 = 删字收缩
+          caretAt(s, 6);
+          s.backspace();
+          c = first(s).content;
+          expect(c.text, 'a codX b');
+          expect(c.marks.single.end, 6);
+        }
       });
     });
   }
@@ -262,15 +283,15 @@ void main() {
       expect(first(s).content.text, '**bold**', reason: 'wysiwyg 无 spin');
       expect(first(s).content.marks, isEmpty);
 
-      // ir:caretAt(9) 在字面对区间外(== matchEnd),选区收口先折
-      // '**bold**' → strong,残尾 `*` 归普通字符;退格删掉它。
+      // ir:纯移光标到 9 零写库不改 L1，但真实编辑（退格删残尾 `*`）触发折叠回 strong。
       final ir = makeState(
         EditableTextContent(text: '**bold***'),
         mode: EditorMode.ir,
       );
+      final revBefore = ir.docRevision;
       caretAt(ir, 9);
-      expect(first(ir).content.text, 'bold*', reason: '光标落点收口即折叠');
-      expect(first(ir).content.marks.single.kind, MarkKind.strong);
+      expect(ir.docRevision, revBefore, reason: '纯移光标不得触发写库');
+      expect(first(ir).content.text, '**bold***');
       ir.backspace();
       expect(first(ir).content.text, 'bold');
       expect(first(ir).content.marks.single.kind, MarkKind.strong);
@@ -311,8 +332,8 @@ void main() {
     });
   });
 
-  group('ir 门控:进入物化/离开折叠(抽查,细粒度见 live/materialize)', () {
-    test('光标进 mark = 整簇物化;右移真实坐标穿出即折叠', () {
+  group('ir 门控:活跃块源缓冲展开与零写库折叠(抽查,细粒度见 live/materialize)', () {
+    test('光标进 mark = 活跃源缓冲展开;右移穿出即视觉折叠且全程零写 L1', () {
       final s = makeState(
         EditableTextContent(
           text: 'bold tail',
@@ -320,28 +341,57 @@ void main() {
         ),
         mode: EditorMode.ir,
       );
+      final revBefore = s.docRevision;
       caretAt(s, 3);
-      var c = first(s).content;
-      expect(c.text, '**bold** tail', reason: '进入物化为字面');
-      expect(c.marks, isEmpty);
-      expect(s.selection!.extent.offset, 5, reason: '光标映射到字面坐标');
-      // 字面区内逐字符移动(6 → 7 → 8);8 = 区间边界,闭区间守卫下
-      // 仍驻留(贴边补字符是正当编辑);9 才彻底离开 → 折叠
+      expect(first(s).content.text, 'bold tail', reason: '纯移光标不改写 L1');
+      expect(first(s).content.marks.single.kind, MarkKind.strong);
+      expect(s.displayBlockFor(first(s)).content.text, '**bold** tail',
+          reason: '活跃块源缓冲展开为可编辑源语法');
+      expect(s.selection!.extent.offset, 5, reason: '光标映射到源坐标');
+      // 源坐标内逐字符移动(6 → 7 → 8)：闭区间内定界符显形
       s.moveCaretHorizontal(1);
       expect(s.selection!.extent.offset, 6);
       s.moveCaretHorizontal(1);
       expect(s.selection!.extent.offset, 7);
       s.moveCaretHorizontal(1);
       expect(s.selection!.extent.offset, 8);
-      expect(first(s).content.text, '**bold** tail', reason: '贴边仍驻留');
+      final revealedAt8 = s
+          .displayBlockFor(first(s))
+          .content
+          .toInlines(
+            forEditing: true,
+            syntaxHighlight: true,
+            revealMarkdownAt: s.irEffectiveRevealOffsetFor('e_0'),
+            hideUnrevealedDelimiters: true,
+          );
+      expect(
+        revealedAt8.whereType<HiddenSyntaxRun>(),
+        isEmpty,
+        reason: '贴边(8)仍在闭区间内，定界符可见',
+      );
+      // 右移到 9：离开 `**bold**` 闭区间，定界符切为 HiddenSyntaxRun(0px 隐藏)
       s.moveCaretHorizontal(1);
-      c = first(s).content;
-      expect(c.text, 'bold tail', reason: '彻底离开字面对区间即折叠');
-      expect(c.marks.single.kind, MarkKind.strong);
-      expect(s.selection!.extent.offset, 5, reason: '折叠后光标回内容坐标');
+      expect(s.selection!.extent.offset, 9);
+      final foldedAt9 = s
+          .displayBlockFor(first(s))
+          .content
+          .toInlines(
+            forEditing: true,
+            syntaxHighlight: true,
+            revealMarkdownAt: s.irEffectiveRevealOffsetFor('e_0'),
+            hideUnrevealedDelimiters: true,
+          );
+      expect(
+        foldedAt9.whereType<HiddenSyntaxRun>(),
+        hasLength(2),
+        reason: '离开语法区后开/闭定界符均隐为 HiddenSyntaxRun',
+      );
+      expect(s.docRevision, revBefore, reason: '全程纯移动光标零递增 docRevision');
+      expect(first(s).content.text, 'bold tail');
+      expect(first(s).content.marks.single.kind, MarkKind.strong);
     });
 
-    test('link 进入物化(href 可编辑),退格 = 删字面字符', () {
+    test('link 活跃源缓冲展开(href 可编辑),退格 = 删源字符并实时同步 L1', () {
       final s = makeState(
         EditableTextContent(
           text: 'text',
@@ -352,23 +402,25 @@ void main() {
         mode: EditorMode.ir,
       );
       caretAt(s, 2); // label 内部
-      var c = first(s).content;
-      expect(c.text, '[text](https://x)', reason: 'link 进入物化');
-      expect(c.marks, isEmpty);
+      expect(first(s).content.text, 'text', reason: '纯进入不改 L1');
+      expect(s.displayBlockFor(first(s)).content.text, '[text](https://x)',
+          reason: 'link 在活跃源缓冲展开');
       expect(s.selection!.extent.offset, 3, reason: 'label 内原位平移 +1');
       s.backspace();
-      c = first(s).content;
-      expect(c.text, '[txt](https://x)', reason: '退格删 label 字符');
-      // 字面占满整块(块内任意位置均驻留)→ 失焦收口折叠回 link,
-      // label 收缩、href 原样
+      expect(s.displayBlockFor(first(s)).content.text, '[txt](https://x)',
+          reason: '退格删源缓冲 label 字符');
+      expect(first(s).content.text, 'txt', reason: 'L1 同步折叠收缩');
+      expect(first(s).content.marks.single.kind, MarkKind.link);
+      expect(first(s).content.marks.single.attr, 'https://x');
+      // 失焦收口释放源缓冲
       s.updateSelection(null);
-      c = first(s).content;
-      expect(c.text, 'txt');
-      expect(c.marks.single.kind, MarkKind.link);
-      expect(c.marks.single.attr, 'https://x');
+      expect(s.displayBlockFor(first(s)).content.text, 'txt');
+      expect(first(s).content.text, 'txt');
+      expect(first(s).content.marks.single.kind, MarkKind.link);
+      expect(first(s).content.marks.single.attr, 'https://x');
     });
 
-    test('物化/折叠是语义保持变换,不进 undo', () {
+    test('展开/折叠零写库,不进 undo', () {
       final s = makeState(
         EditableTextContent(
           text: 'bold tail',
@@ -376,11 +428,15 @@ void main() {
         ),
         mode: EditorMode.ir,
       );
-      caretAt(s, 2); // 物化
-      expect(first(s).content.text, '**bold** tail');
-      expect(s.canUndo, isFalse, reason: '物化不产生历史步骤');
+      final revBefore = s.docRevision;
+      caretAt(s, 2); // 激活源缓冲并命中展开
+      expect(first(s).content.text, 'bold tail');
+      expect(s.displayBlockFor(first(s)).content.text, '**bold** tail');
+      expect(s.docRevision, revBefore);
+      expect(s.canUndo, isFalse, reason: '展开不产生历史步骤');
       caretAt(s, 12); // 移出折叠
       expect(first(s).content.text, 'bold tail');
+      expect(s.docRevision, revBefore);
       expect(s.canUndo, isFalse, reason: '折叠同样不产生历史步骤');
     });
   });

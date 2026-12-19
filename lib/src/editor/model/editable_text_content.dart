@@ -73,7 +73,7 @@ enum MarkKind {
   size,
 
   /// 其余 HTML 样式标签(`<small>`/`<big>`/`<mark>`/`<sup>`/`<sub>`/
-  /// `<kbd>`)→ StyledRun(InlineStyleKind.X)。同 underline 一样纯样式、
+  /// `<samp>`/`<tt>`/`<kbd>`)→ StyledRun(InlineStyleKind.X)。同 underline 一样纯样式、
   /// 无 attr,mark 化道理相同。
   smallStyle,
   bigStyle,
@@ -81,29 +81,65 @@ enum MarkKind {
   superscript,
   subscript,
   monospaceStyle,
+  kbd,
 }
 
-/// [MarkKind] ↔ [InlineStyleKind] 双向映射(纯样式类,无 attr 的那六个)。
+/// [MarkKind] 的属性推导扩展（穷尽 switch，新增枚举项时编译期强制声明）。
+extension MarkKindProperties on MarkKind {
+  /// 相邻按键即使样式相同，也分别代表一次输入。
+  bool get mergesAdjacent => this != MarkKind.kbd;
+
+  /// 该样式是否依赖 [MarkSpan.attr] 承载语义值。
+  ///
+  /// 依赖 attr 的样式不参与无参数的 pending 样式集（[EditableTextContent.marksAt]
+  /// 与 [EditableTextContent.applyExactMarks]），避免产生 `attr == null` 的脏区间
+  /// 或覆盖/挖空既有属性区间。
+  bool get requiresAttr => switch (this) {
+        MarkKind.link ||
+        MarkKind.textColor ||
+        MarkKind.bgColor ||
+        MarkKind.size =>
+          true,
+        MarkKind.em ||
+        MarkKind.strong ||
+        MarkKind.inlineCode ||
+        MarkKind.underline ||
+        MarkKind.lineThrough ||
+        MarkKind.spoilerInline ||
+        MarkKind.smallStyle ||
+        MarkKind.bigStyle ||
+        MarkKind.markStyle ||
+        MarkKind.superscript ||
+        MarkKind.subscript ||
+        MarkKind.kbd ||
+        MarkKind.monospaceStyle =>
+          false,
+      };
+}
+
+/// [MarkKind] ↔ [InlineStyleKind] 双向映射。
 InlineStyleKind? _styleKindFor(MarkKind kind) => switch (kind) {
-  MarkKind.smallStyle => InlineStyleKind.small,
-  MarkKind.bigStyle => InlineStyleKind.big,
-  MarkKind.markStyle => InlineStyleKind.mark,
-  MarkKind.superscript => InlineStyleKind.superscript,
-  MarkKind.subscript => InlineStyleKind.subscript,
-  MarkKind.monospaceStyle => InlineStyleKind.monospace,
-  _ => null,
-};
+      MarkKind.smallStyle => InlineStyleKind.small,
+      MarkKind.bigStyle => InlineStyleKind.big,
+      MarkKind.markStyle => InlineStyleKind.mark,
+      MarkKind.superscript => InlineStyleKind.superscript,
+      MarkKind.subscript => InlineStyleKind.subscript,
+      MarkKind.monospaceStyle => InlineStyleKind.monospace,
+      MarkKind.kbd => InlineStyleKind.kbd,
+      _ => null,
+    };
 
 MarkKind? _markKindFor(InlineStyleKind kind) => switch (kind) {
-  InlineStyleKind.underline => MarkKind.underline,
-  InlineStyleKind.lineThrough => MarkKind.lineThrough,
-  InlineStyleKind.small => MarkKind.smallStyle,
-  InlineStyleKind.big => MarkKind.bigStyle,
-  InlineStyleKind.mark => MarkKind.markStyle,
-  InlineStyleKind.superscript => MarkKind.superscript,
-  InlineStyleKind.subscript => MarkKind.subscript,
-  InlineStyleKind.monospace => MarkKind.monospaceStyle,
-};
+      InlineStyleKind.underline => MarkKind.underline,
+      InlineStyleKind.lineThrough => MarkKind.lineThrough,
+      InlineStyleKind.small => MarkKind.smallStyle,
+      InlineStyleKind.big => MarkKind.bigStyle,
+      InlineStyleKind.mark => MarkKind.markStyle,
+      InlineStyleKind.superscript => MarkKind.superscript,
+      InlineStyleKind.subscript => MarkKind.subscript,
+      InlineStyleKind.monospace => MarkKind.monospaceStyle,
+      InlineStyleKind.kbd => MarkKind.kbd,
+    };
 
 /// 一段样式区间 `[start, end)`(扁平文本坐标)。
 ///
@@ -132,13 +168,13 @@ class MarkSpan {
 
   bool get isEmpty => start >= end;
 
-  MarkSpan copyWith({int? start, int? end, bool? isAutoLink}) => MarkSpan(
-    start: start ?? this.start,
-    end: end ?? this.end,
-    kind: kind,
-    attr: attr,
-    isAutoLink: isAutoLink ?? this.isAutoLink,
-  );
+  MarkSpan copyWith({int? start, int? end}) => MarkSpan(
+        start: start ?? this.start,
+        end: end ?? this.end,
+        kind: kind,
+        attr: attr,
+        isAutoLink: isAutoLink,
+      );
 
   @override
   bool operator ==(Object other) =>
@@ -167,13 +203,7 @@ class EditableTextContent {
     List<MarkSpan> marks = const [],
     Map<int, InlineNode> atoms = const {},
     Set<int> softBreaks = const {},
-  })  : marks = List.unmodifiable(
-          marks.where((m) => !m.isEmpty).toList()
-            ..sort((a, b) {
-              final c = a.start.compareTo(b.start);
-              return c != 0 ? c : a.end.compareTo(b.end);
-            }),
-        ),
+  })  : marks = _normalizeMarks(marks, text),
         atoms = Map.unmodifiable(atoms),
         softBreaks = Set.unmodifiable(softBreaks),
         assert(softBreaks.every(
@@ -185,6 +215,57 @@ class EditableTextContent {
           ),
           'atoms 的每个 offset 必须指向文本中的 kAtomChar',
         );
+
+  /// 构造器不变量归一化：过滤空区间、按 `(start, end)` 排序，并将严格首尾相接
+  /// (`prev.end == m.start`) 且 `(kind, attr, isAutoLink)` 相同的非自动裸链 span
+  /// 合并为单段。相邻按键各自保留边界，例如 Ctrl、Shift 和句点。
+  ///
+  /// 严格不合并重叠区间 (`prev.end > m.start`)，以免破坏嵌套标签计数等依赖；
+  /// 发生合并后重排以维持 `(start, end)` 升序不变量。
+  static List<MarkSpan> _normalizeMarks(List<MarkSpan> marks, String text) {
+    final sorted = [
+      for (final m in marks)
+        if (!m.isEmpty) m,
+    ];
+    if (sorted.length <= 1) return List.unmodifiable(sorted);
+    sorted.sort((a, b) {
+      final c = a.start.compareTo(b.start);
+      return c != 0 ? c : a.end.compareTo(b.end);
+    });
+    final out = <MarkSpan>[];
+    final lastIndexByKey = <(MarkKind, String?, bool?), int>{};
+    var merged = false;
+    for (final m in sorted) {
+      if (m.kind.mergesAdjacent && !_isAutoBareLinkSpan(text, m)) {
+        final key = (m.kind, m.attr, m.isAutoLink);
+        final prevIdx = lastIndexByKey[key];
+        if (prevIdx != null && out[prevIdx].end == m.start) {
+          out[prevIdx] = out[prevIdx].copyWith(end: m.end);
+          merged = true;
+          continue;
+        }
+        lastIndexByKey[key] = out.length;
+      }
+      out.add(m);
+    }
+    if (merged) {
+      out.sort((a, b) {
+        final c = a.start.compareTo(b.start);
+        return c != 0 ? c : a.end.compareTo(b.end);
+      });
+    }
+    return List.unmodifiable(out);
+  }
+
+  /// 该 span 是否为自动裸链（严禁与相邻同 href 自动裸链拼接合并）。
+  static bool _isAutoBareLinkSpan(String text, MarkSpan m) {
+    if (m.kind != MarkKind.link || m.isAutoLink == false) return false;
+    if (m.isAutoLink == true) return true;
+    if (m.attr == null || m.attr!.isEmpty) return false;
+    final s = m.start.clamp(0, text.length);
+    final e = m.end.clamp(s, text.length);
+    return isBareLinkText(text.substring(s, e), m.attr!);
+  }
 
   static final EditableTextContent empty = EditableTextContent(text: '');
 
@@ -203,10 +284,16 @@ class EditableTextContent {
 
   int get length => text.length;
 
-  /// 剥除文本里的裸 FFFC(用户/IME 输入不允许自带哨兵 —— 只能经
-  /// [insertAtom]/fromInlines 建立原子)。
-  static String sanitizeText(String input) =>
-      input.contains(kAtomChar) ? input.replaceAll(kAtomChar, '') : input;
+  /// 剥除文本里的裸 FFFC，并将 `\r\n` / `\r` 统一归一化为 `\n`
+  ///（用户/IME 输入不允许自带哨兵或混合换行符 —— 原子只能经 [insertAtom]/fromInlines 建立）。
+  static String sanitizeText(String input) {
+    var out = input;
+    if (out.contains(kAtomChar)) out = out.replaceAll(kAtomChar, '');
+    if (out.contains('\r')) {
+      out = out.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+    }
+    return out;
+  }
 
   /// Color → `#rrggbb`(mark attr 存这个形态,与序列化口径一致)。
   static String _hex(Color c) =>
@@ -284,10 +371,11 @@ class EditableTextContent {
   ) {
     for (final node in nodes) {
       switch (node) {
-        // 防御:显形虚拟定界符只存在于编辑渲染产物,不该被喂回模型;
-        // 不拦的话会落进下面的 TextRun 分支(子类),把 `**` 字面量写进
-        // 文档 —— 显形泄漏成真字符。
+        // 防御:显形虚拟定界符与 IR 隐藏语法定界符只存在于编辑渲染产物,
+        // 不该被喂回模型;不拦的话会落进下面的 TextRun 分支(子类),把定界符
+        // 字面量写进文档 —— 显形泄漏成真字符。
         case EditingDelimiterRun():
+        case HiddenSyntaxRun():
           break;
         case TextRun(:final text):
           _appendText(buf, marks, activeKinds, sanitizeText(text));
@@ -301,10 +389,21 @@ class EditableTextContent {
           _flattenInto(children, buf, marks, atoms, softBreaks,
               [...activeKinds, (MarkKind.strong, node.editorSyntax)]);
         case InlineCodeRun(:final text):
-          _appendText(buf, marks, [
-            ...activeKinds,
-            (MarkKind.inlineCode, null),
-          ], sanitizeText(text));
+          _appendText(
+            buf,
+            marks,
+            [...activeKinds, (MarkKind.inlineCode, null)],
+            sanitizeText(text),
+          );
+        case StyledRun(kind: InlineStyleKind.kbd, :final children):
+          // 一对标签对应一个按键。按叶子追加样式会把相邻按键拼成一段。
+          final start = buf.length;
+          final index = marks.length;
+          _flattenInto(children, buf, marks, atoms, softBreaks, activeKinds);
+          marks.insert(
+            index,
+            MarkSpan(start: start, end: buf.length, kind: MarkKind.kbd),
+          );
         case StyledRun(:final kind, :final children):
           final mapped = _markKindFor(kind);
           _flattenInto(
@@ -313,9 +412,7 @@ class EditableTextContent {
             marks,
             atoms,
             softBreaks,
-            mapped == null
-                ? activeKinds
-                : [...activeKinds, (mapped, node.editorSyntax)],
+            mapped == null ? activeKinds : [...activeKinds, (mapped, node.editorSyntax)],
           );
         // ---- M5 白名单:行内剧透 / 链接(mark 化,内容可编辑) ----
         case SpoilerRun(:final children):
@@ -333,31 +430,19 @@ class EditableTextContent {
         case LinkRun(:final hashtagRef) when hashtagRef != null:
           atoms[buf.length] = node;
           _appendText(buf, marks, activeKinds, kAtomChar);
-        case LinkRun(
-          :final href,
-          :final children,
-          :final isOneboxLink,
-          :final editorLinkSource,
-        ):
+        case LinkRun(:final href, :final children, :final isOneboxLink,
+            :final editorLinkSource):
           if (editorLinkSource != null) {
             final start = buf.length;
             _flattenInto(children, buf, marks, atoms, softBreaks, activeKinds);
             final source = editorLinkSource.isAutoLink;
-            final previous = marks.lastIndexWhere((m) =>
-                m.kind == MarkKind.link &&
-                m.attr == href &&
-                m.isAutoLink == source &&
-                m.end == start);
+            final previous = marks.lastIndexWhere((m) => m.kind == MarkKind.link &&
+                m.attr == href && m.isAutoLink == source && m.end == start);
             if (previous >= 0) {
               marks[previous] = marks[previous].copyWith(end: buf.length);
             } else {
-              marks.add(MarkSpan(
-                start: start,
-                end: buf.length,
-                kind: MarkKind.link,
-                attr: href,
-                isAutoLink: source,
-              ));
+              marks.add(MarkSpan(start: start, end: buf.length,
+                  kind: MarkKind.link, attr: href, isAutoLink: source));
             }
           } else if (isOneboxLink) {
             // 裸 URL 显示安全解码后的地址，不显示动态页面标题，也不把
@@ -370,29 +455,18 @@ class EditableTextContent {
                 : null;
             final display = label != null &&
                     isBareLinkText(label, href, allowDecoded: true)
-                ? label
-                : displayLinkText(href);
+                ? label : displayLinkText(href);
             _appendText(buf, marks, activeKinds, sanitizeText(display));
-            marks.add(MarkSpan(
-              start: start,
-              end: buf.length,
-              kind: MarkKind.link,
-              attr: href,
-              isAutoLink: true,
-            ));
+            marks.add(MarkSpan(start: start, end: buf.length,
+                kind: MarkKind.link, attr: href, isAutoLink: true));
           } else {
             final start = buf.length;
             _flattenInto(children, buf, marks, atoms, softBreaks, activeKinds);
             // 无自动链接标记的 <a> 不能裸化。尤其同名显式链接独占一行
             // 时，裸写会新增 onebox 语义。普通行内裸链无法仅靠 HTML
             // 区分，保守写回显式语法仍保留其 cooked 结构。
-            marks.add(MarkSpan(
-              start: start,
-              end: buf.length,
-              kind: MarkKind.link,
-              attr: href,
-              isAutoLink: false,
-            ));
+            marks.add(MarkSpan(start: start, end: buf.length,
+                kind: MarkKind.link, attr: href, isAutoLink: false));
           }
         // ---- 原子(一等公民):哨兵占位 + 身份入表 ----
         case EmojiRun():
@@ -401,8 +475,8 @@ class EditableTextContent {
         case MentionRun():
           atoms[buf.length] = node;
           _appendText(buf, marks, activeKinds, kAtomChar);
+        case ChecklistRun():
         case LocalDateRun():
-          // 时间 chip:行内原子(M5;序列化写回 [date=…])
           atoms[buf.length] = node;
           _appendText(buf, marks, activeKinds, kAtomChar);
         case ImageRun():
@@ -417,12 +491,12 @@ class EditableTextContent {
           _flattenInto(children, buf, marks, atoms, softBreaks,
               [...activeKinds, (MarkKind.size, pctRaw ?? _pct(scale))]);
         case ColoredRun(
-          :final color,
-          :final background,
-          :final colorRaw,
-          :final backgroundRaw,
-          :final children,
-        ):
+            :final color,
+            :final background,
+            :final colorRaw,
+            :final backgroundRaw,
+            :final children
+          ):
           // 颜色 → 带 attr 的 mark(见 MarkKind.textColor 注释:岛化会
           // 让整行变只读、光标消失)。attr 优先存 CSS 原文(colorRaw/
           // backgroundRaw,`red`/`#F00` 等逐字保留),程序化构造才写 hex。
@@ -461,8 +535,9 @@ class EditableTextContent {
     for (final frame in {...activeKinds}) {
       final (kind, attr) = frame;
       // 与紧邻的同 kind 同 attr 区间合并(嵌套展开会产生相邻碎段)。
-      final lastIdx = marks.lastIndexWhere((m) =>
-          m.kind == kind && m.attr == attr && m.isAutoLink == null);
+      final lastIdx =
+          marks.lastIndexWhere((m) =>
+              m.kind == kind && m.attr == attr && m.isAutoLink == null);
       if (lastIdx >= 0 && marks[lastIdx].end == start) {
         marks[lastIdx] = marks[lastIdx].copyWith(end: end);
       } else {
@@ -487,8 +562,12 @@ class EditableTextContent {
   /// 字色 + 下划线。
   ///
   /// [revealMarkdownAt]:显形位置(内容偏移;仅 [forEditing] 生效)。
-  /// 光标命中的 mark 区间(含边界)两端插 [EditingDelimiterRun] 虚拟
-  /// 定界符(零逻辑宽,纯渲染投影);null = 不显形。
+  /// - 普通模式：光标命中的 mark 区间(含边界)两端插 [EditingDelimiterRun]
+  ///   虚拟定界符(零逻辑宽,纯渲染投影);null = 不显形。
+  /// - IR 源视图模式（[syntaxHighlight] 且 [hideUnrevealedDelimiters] 为 true）：
+  ///   扫描源文本语法对，闭区间命中 [revealMarkdownAt] 的定界符渲染为淡色可编辑
+  ///   文本（`renderLen == delim.length`），未命中的定界符发射 [HiddenSyntaxRun]
+  ///   （`renderLen = 0`，不进 TextPainter），内容段统一按对应语法着色渲染。
   /// [editingDelimiterColor]:定界符淡色(主题 outline)。
   List<InlineNode> toInlines({
     bool forEditing = false,
@@ -496,14 +575,23 @@ class EditableTextContent {
     Color? editingDelimiterColor,
     int? revealMarkdownAt,
     bool syntaxHighlight = false,
+    bool hideUnrevealedDelimiters = false,
   }) {
     if (text.isEmpty) return const [];
 
-    // ir 字面语法着色(Vditor「符号可见 + 格式保持」):物化字面
-    // `*123*` 编辑态渲染出斜体内容 + 淡色定界符。实现 = 把语法命中
-    // 合成**临时 marks**(内容段→对应 kind;定界符段→淡色 textColor)
-    // 喂回本函数的既有切段/样式管线 —— 纯展示,文本/坐标零改动
-    // (字面字符全是真实字符;与 EditingDelimiterRun 零宽投影无关)。
+    // IR 源视图按光标显隐模式：未命中语法对定界符走 HiddenSyntaxRun(0px)，
+    // 命中语法对定界符渲染淡色可编辑文本，内容段始终保持富文本样式。
+    if (forEditing && syntaxHighlight && hideUnrevealedDelimiters) {
+      return _toInlinesIrSource(
+        editingLinkColor: editingLinkColor,
+        editingDelimiterColor: editingDelimiterColor,
+        revealMarkdownAt: revealMarkdownAt,
+      );
+    }
+
+    // IR 展开态字面语法着色(符号可见 + 格式保持):把字面语法命中
+    // 合成临时 marks（内容段→对应 kind；定界符段→淡色 textColor）
+    // 喂回本函数的既有切段/样式管线 —— 纯展示,文本/坐标零改动。
     if (forEditing && syntaxHighlight) {
       final hits = scanInlineSyntax(this);
       if (hits.isNotEmpty) {
@@ -512,12 +600,7 @@ class EditableTextContent {
             : _hex(editingDelimiterColor);
         final synthetic = <MarkSpan>[
           for (final h in hits) ...[
-            // 内容样式只罩**内容段**:`<mark>` 的黄底/`~~` 的删除线涂
-            // 到标签字面上是错的(样式只属于内容,Vditor 同款)。斜体
-            // 内容与后随定界符的合成斜体重叠由 flattener 的尾字校正
-            // (italic correction)解决,不再靠把定界符一起斜。
-            // (link 不合成 —— 编辑态 label 蓝色下划线反而掩盖「这是
-            // 待编辑字面」;inlineCode 合成后自带灰底/等宽)
+            // 内容样式只罩内容段（link 不合成，展开态链接在无隐藏模式下维持待编辑字面）。
             if (h.kind != MarkKind.link)
               MarkSpan(
                 start: h.start + h.openLen,
@@ -543,7 +626,7 @@ class EditableTextContent {
           ],
         ];
         if (synthetic.isNotEmpty) {
-          // 合成 marks 是展示专用:递归**不传** revealMarkdownAt ——
+          // 合成 marks 是展示专用:递归不传 revealMarkdownAt ——
           // 否则显形逻辑会把临时着色 mark 再展开成 [color=…] 字面。
           return EditableTextContent(
             text: text,
@@ -559,15 +642,108 @@ class EditableTextContent {
       }
     }
 
+    return _toInlinesCore(
+      forEditing: forEditing,
+      editingLinkColor: editingLinkColor,
+      editingDelimiterColor: editingDelimiterColor,
+      revealMarkdownAt: revealMarkdownAt,
+      styleMarks: marks,
+      revealableSourceMarks: marks,
+    );
+  }
+
+  /// IR 源视图专用渲染入口：将扫描到的行内语法对按 [revealMarkdownAt] 闭区间
+  /// 拆分为「淡色可编辑定界符」「零宽 [HiddenSyntaxRun] 定界符」与「按语法着色的内容段」，
+  /// 同时完整保留 `this.marks` 中的不可往返排除区样式与 `atoms` 原子节点。
+  List<InlineNode> _toInlinesIrSource({
+    Color? editingLinkColor,
+    Color? editingDelimiterColor,
+    int? revealMarkdownAt,
+  }) {
+    final hits = scanInlineSyntax(this);
+    if (hits.isEmpty) {
+      return _toInlinesCore(
+        forEditing: true,
+        editingLinkColor: editingLinkColor,
+        editingDelimiterColor: editingDelimiterColor,
+        revealMarkdownAt: revealMarkdownAt,
+        styleMarks: marks,
+        revealableSourceMarks: marks,
+      );
+    }
+
+    final caret = revealMarkdownAt?.clamp(0, text.length);
+    final hiddenRanges = <(int, int)>[];
+    final dimDelimiterRanges = <(int, int)>[];
+    final syntaxContentMarks = <MarkSpan>[];
+
+    for (final h in hits) {
+      final openStart = h.start;
+      final openEnd = openStart + h.openLen;
+      final contentEnd = openEnd + h.contentLen;
+      final closeEnd = contentEnd + h.closeLen;
+      final revealed = caret != null && openStart <= caret && caret <= closeEnd;
+      if (revealed) {
+        if (openEnd > openStart) dimDelimiterRanges.add((openStart, openEnd));
+        if (closeEnd > contentEnd) {
+          dimDelimiterRanges.add((contentEnd, closeEnd));
+        }
+      } else {
+        if (openEnd > openStart) hiddenRanges.add((openStart, openEnd));
+        if (closeEnd > contentEnd) hiddenRanges.add((contentEnd, closeEnd));
+      }
+      if (contentEnd > openEnd) {
+        syntaxContentMarks.add(
+          MarkSpan(
+            start: openEnd,
+            end: contentEnd,
+            kind: h.kind,
+            attr: h.attr,
+            isAutoLink: h.kind == MarkKind.link ? false : null,
+          ),
+        );
+      }
+    }
+
+    return _toInlinesCore(
+      forEditing: true,
+      editingLinkColor: editingLinkColor,
+      editingDelimiterColor: editingDelimiterColor,
+      revealMarkdownAt: revealMarkdownAt,
+      styleMarks: [...marks, ...syntaxContentMarks],
+      revealableSourceMarks: marks,
+      hiddenRanges: hiddenRanges,
+      dimDelimiterRanges: dimDelimiterRanges,
+    );
+  }
+
+  List<InlineNode> _toInlinesCore({
+    required bool forEditing,
+    Color? editingLinkColor,
+    Color? editingDelimiterColor,
+    int? revealMarkdownAt,
+    required List<MarkSpan> styleMarks,
+    required List<MarkSpan> revealableSourceMarks,
+    List<(int, int)> hiddenRanges = const [],
+    List<(int, int)> dimDelimiterRanges = const [],
+  }) {
     final revealedMarks = forEditing && revealMarkdownAt != null
-        ? revealableMarksAt(revealMarkdownAt)
+        ? _revealableMarksIn(revealableSourceMarks, revealMarkdownAt)
         : const <MarkSpan>[];
 
     // 1. 收集切点
     final cuts = <int>{0, text.length};
-    for (final m in marks) {
+    for (final m in styleMarks) {
       cuts.add(m.start.clamp(0, text.length));
       cuts.add(m.end.clamp(0, text.length));
+    }
+    for (final (s, e) in hiddenRanges) {
+      cuts.add(s.clamp(0, text.length));
+      cuts.add(e.clamp(0, text.length));
+    }
+    for (final (s, e) in dimDelimiterRanges) {
+      cuts.add(s.clamp(0, text.length));
+      cuts.add(e.clamp(0, text.length));
     }
     // '\n' 与原子单独成段
     for (var i = 0; i < text.length; i++) {
@@ -578,16 +754,35 @@ class EditableTextContent {
     }
     final points = cuts.toList()..sort();
 
+    bool coveredBy(List<(int, int)> ranges, int s, int e) {
+      for (final (rs, re) in ranges) {
+        if (rs <= s && e <= re) return true;
+      }
+      return false;
+    }
+
     // 2. 逐片段构建
     final out = <InlineNode>[];
+
+    // 一个按键内可以有多段格式。等到标签末尾再把这些片段包在同一个框中。
+    Map<int, List<int>>? keyStartsByEnd;
+    void closeKeys(int offset) {
+      final starts = keyStartsByEnd?.remove(offset);
+      if (starts == null) return;
+      for (final start in starts.reversed) {
+        final children = out.sublist(start);
+        out.removeRange(start, out.length);
+        out.add(StyledRun(kind: InlineStyleKind.kbd, children: children));
+      }
+    }
 
     // 显形定界符:片段边界处按嵌套序发射(开定界符外层先、闭定界符
     // 内层先 —— 与序列化定序单一真相,显示形态 = raw 形态:同区间尊重
     // marks 列表序(原 DOM 嵌套方向),硬约束 kind 按 kMarkNestingOrder,
     // 见 compareSameSpanMarkOpen)。
     final markListIndex = <MarkSpan, int>{};
-    for (var i = 0; i < marks.length; i++) {
-      markListIndex.putIfAbsent(marks[i], () => i);
+    for (var i = 0; i < revealableSourceMarks.length; i++) {
+      markListIndex.putIfAbsent(revealableSourceMarks[i], () => i);
     }
     void appendDelimiters(int offset, {required bool opening}) {
       if (revealedMarks.isEmpty) return;
@@ -599,11 +794,7 @@ class EditableTextContent {
       int openCompare(MarkSpan a, MarkSpan b) {
         if (a.start == b.start && a.end == b.end) {
           return compareSameSpanMarkOpen(
-            a,
-            markListIndex[a] ?? 0,
-            b,
-            markListIndex[b] ?? 0,
-          );
+              a, markListIndex[a] ?? 0, b, markListIndex[b] ?? 0);
         }
         return kMarkNestingOrder
             .indexOf(a.kind)
@@ -635,15 +826,32 @@ class EditableTextContent {
       final s = points[i];
       final e = points[i + 1];
       if (s >= e) continue;
+      closeKeys(s);
       appendDelimiters(s, opening: false);
       appendDelimiters(s, opening: true);
       final piece = text.substring(s, e);
+      if (hiddenRanges.isNotEmpty && coveredBy(hiddenRanges, s, e)) {
+        out.add(HiddenSyntaxRun(piece));
+        continue;
+      }
+      if (dimDelimiterRanges.isNotEmpty &&
+          coveredBy(dimDelimiterRanges, s, e)) {
+        out.add(
+          editingDelimiterColor != null
+              ? ColoredRun(
+                  color: editingDelimiterColor,
+                  children: [TextRun(piece)],
+                )
+              : TextRun(piece),
+        );
+        continue;
+      }
       if (piece == '\n') {
         out.add(LineBreakRun(soft: softBreaks.contains(s)));
         continue;
       }
       final kinds = <MarkKind>{
-        for (final m in marks)
+        for (final m in styleMarks)
           if (m.start <= s && m.end >= e) m.kind,
       };
       // link href:覆盖片段的 link mark 的 attr(同帧唯一)
@@ -657,10 +865,14 @@ class EditableTextContent {
       String? sizePct;
       String? strongSyntax, emSyntax, underlineSyntax, strikeSyntax;
       var fgW = -1, bgW = -1, szW = -1;
-      for (final m in marks) {
+      for (final m in styleMarks) {
         if (m.start > s || m.end < e) continue;
         final w = m.end - m.start;
         switch (m.kind) {
+          case MarkKind.kbd:
+            if (m.start == s) {
+              ((keyStartsByEnd ??= {})[m.end] ??= []).add(out.length);
+            }
           case MarkKind.lineThrough:
             strikeSyntax = m.attr;
           case MarkKind.strong:
@@ -703,24 +915,16 @@ class EditableTextContent {
         // 无身份的孤儿哨兵(不变量破坏,构造器断言防):静默丢弃。
         continue;
       }
-      out.add(
-        _wrapPiece(
-          piece,
-          kinds,
-          href,
+      out.add(_wrapPiece(piece, kinds, href,
           forEditing: forEditing,
           editingLinkColor: editingLinkColor,
           isAutoLink: isAutoLink,
           fgHex: fgHex,
           bgHex: bgHex,
           sizePct: sizePct,
-          strongSyntax: strongSyntax,
-          emSyntax: emSyntax,
-          underlineSyntax: underlineSyntax,
-          strikeSyntax: strikeSyntax,
-        ),
-      );
+          strongSyntax: strongSyntax, emSyntax: emSyntax, underlineSyntax: underlineSyntax, strikeSyntax: strikeSyntax));
     }
+    closeKeys(text.length);
     appendDelimiters(text.length, opening: false);
     return _applyOnlyEmoji(out);
   }
@@ -728,18 +932,20 @@ class EditableTextContent {
   /// 显形探测:光标(collapsed)在 [offset] 时需要展开定界符的 mark
   /// 集合 —— 区间**含边界**命中(`start <= caret <= end`,官方
   /// getMarkRange 的 inclusive 语义:贴着 mark 两端也显形)。
-  List<MarkSpan> revealableMarksAt(int offset) {
+  List<MarkSpan> revealableMarksAt(int offset) =>
+      _revealableMarksIn(marks, offset);
+
+  List<MarkSpan> _revealableMarksIn(List<MarkSpan> source, int offset) {
     final caret = offset.clamp(0, text.length);
     return [
-      for (final mark in marks)
+      for (final mark in source)
         if (mark.start <= caret && caret <= mark.end && !isBareLink(mark)) mark,
     ];
   }
 
   /// 文本与链接目标匹配。这里只判文本，是否省略包装还必须检查来源。
   /// 显式同名链接仍应支持 IR 点击展开，不能仅因文字相同就跳过。
-  bool isSelfLabelledLink(MarkSpan mark) =>
-      mark.kind == MarkKind.link &&
+  bool isSelfLabelledLink(MarkSpan mark) => mark.kind == MarkKind.link &&
       mark.attr != null &&
       mark.attr!.isNotEmpty &&
       isBareLinkText(text.substring(mark.start, mark.end), mark.attr!,
@@ -772,10 +978,10 @@ class EditableTextContent {
           indices.add(i);
           continue;
         }
-        // 显形虚拟定界符不算内容(零逻辑宽,纯渲染投影)—— 否则光标进入
+        // 显形虚拟定界符与隐藏定界符不算内容—— 否则光标进入
         // 覆盖纯 emoji 行的 mark 时,大表情会因定界符出现而突然缩小。
-        // 必须先于 TextRun 判(EditingDelimiterRun 是 TextRun 子类)。
-        if (n is EditingDelimiterRun) continue;
+        // 必须先于 TextRun 判(均为 TextRun 子类)。
+        if (n is EditingDelimiterRun || n is HiddenSyntaxRun) continue;
         // 纯空白不算内容;其余任何节点都让本行不再是"只有表情"
         if (n is TextRun && n.text.trim().isEmpty) continue;
         return;
@@ -821,10 +1027,10 @@ class EditableTextContent {
   ///
   /// 判据不重写第二份 —— 直接看编辑渲染出口([toInlines] →
   /// [_applyOnlyEmoji])的产物,与实际渲染**构造上同源**,不会漂移。
-  /// 实例不可变,late final 缓存首算结果。
-  late final bool hasOnlyEmojiLine = toInlines(
-    forEditing: true,
-  ).any((n) => n is EmojiRun && n.isOnlyEmoji);
+  /// 实例不可变,late final 缓存首算结果；无 EmojiRun 原子时直接短路返回 false。
+  late final bool hasOnlyEmojiLine =
+      atoms.values.any((a) => a is EmojiRun) &&
+      toInlines(forEditing: true).any((n) => n is EmojiRun && n.isOnlyEmoji);
 
   /// 超过这个数量就不再算大表情(对齐 Discourse)。
   static const int _maxOnlyEmoji = 3;
@@ -839,11 +1045,8 @@ class EditableTextContent {
     if (forEditing) return atom; // 编辑态原子裸渲染(遮罩/链接壳都不加)
     InlineNode node = atom;
     if (kinds.contains(MarkKind.link)) {
-      node = LinkRun(
-        href: href ?? '',
-        children: [node],
-        editorLinkSource: (isAutoLink: isAutoLink),
-      );
+      node = LinkRun(href: href ?? '', children: [node],
+          editorLinkSource: (isAutoLink: isAutoLink));
     }
     if (kinds.contains(MarkKind.spoilerInline)) {
       node = SpoilerRun(children: [node]);
@@ -872,20 +1075,12 @@ class EditableTextContent {
     } else {
       node = TextRun(piece);
       if (kinds.contains(MarkKind.lineThrough)) {
-        node = StyledRun(
-          kind: InlineStyleKind.lineThrough,
-          children: [node],
-          editorSyntax: strikeSyntax,
-        );
+        node = StyledRun(kind: InlineStyleKind.lineThrough, children: [node], editorSyntax: strikeSyntax);
       }
       if (kinds.contains(MarkKind.underline) ||
           (forEditing && kinds.contains(MarkKind.link))) {
         // 编辑态 link 借下划线样式(真 LinkRun 的 recognizer 会抢手势)
-        node = StyledRun(
-          kind: InlineStyleKind.underline,
-          children: [node],
-          editorSyntax: underlineSyntax,
-        );
+        node = StyledRun(kind: InlineStyleKind.underline, children: [node], editorSyntax: underlineSyntax);
       }
       for (final k in const [
         MarkKind.smallStyle,
@@ -929,11 +1124,8 @@ class EditableTextContent {
     }
     // link/spoiler 包最外(阅读端 <a>/<span class=spoiler> 里嵌样式的形态)
     if (kinds.contains(MarkKind.link)) {
-      node = LinkRun(
-        href: href ?? '',
-        children: [node],
-        editorLinkSource: (isAutoLink: isAutoLink),
-      );
+      node = LinkRun(href: href ?? '', children: [node],
+          editorLinkSource: (isAutoLink: isAutoLink));
     }
     if (kinds.contains(MarkKind.spoilerInline)) {
       node = SpoilerRun(children: [node]);
@@ -968,9 +1160,8 @@ class EditableTextContent {
   }) {
     final scale = parsePct(pct);
     if (scale == null) return node;
-    final effective = forEditing && scale < hiddenSizeThreshold
-        ? hiddenSizeEditingScale
-        : scale;
+    final effective =
+        forEditing && scale < hiddenSizeThreshold ? hiddenSizeEditingScale : scale;
     return SizedRun(scale: effective, pctRaw: pct, children: [node]);
   }
 
@@ -1001,32 +1192,26 @@ class EditableTextContent {
   // 编辑原语(全部返回新实例;atoms 表随区间同步平移)
   // -----------------------------------------------------------------
 
+  /// 末端打字是否延伸该 mark(主流编辑器 inclusive marks 语义:粗体/颜色/字号/行内代码
+  /// 末尾继续打字 = 继续格式;link 除外,链接尾打字不延伸)。
+  ///
+  /// 注意:在 [insert] 中 `m.end == offset` 延伸时，后续 `other.start >= offset`
+  /// 的区间会同步右移 `+ len`，不会与不同 attr 的后续同 kind 区间重叠。
+  /// 闭定界符收尾的「续打回正文」由 input_rules 通过 pending marks 显式控制。
+  static bool isInclusiveMark(MarkSpan m) => m.kind != MarkKind.link;
+
   /// 在 [offset] 处插入 [inserted]。样式区间调整规则:
   /// - 区间完全在插入点前/后:不变/整体右移;
-  /// - 插入点在区间内部(start < offset < end):区间拉长(延续样式,
-  ///   对齐主流编辑器"在粗体中间打字仍是粗体");
-  /// - 插入点恰在区间边界:不延续(在粗体结尾打字回到正常)。
+  /// - 插入点在区间内部(start < offset < end):区间拉长(延续样式);
+  /// - 插入点恰在区间边界:由 [extendMarksAtEnd]/[extendAttrMarksAtEnd]/[extendMarksAtStart] 控制。
   ///
   /// 注意:[inserted] 未经 [sanitizeText] —— 调用方(EditorState/
   /// insertAtom)负责;insertAtom 恰要插入哨兵本体,不能在这里一刀切剥。
-  /// 末端打字是否延伸该 mark(主流编辑器 inclusive marks 语义:粗体末尾
-  /// 继续打字 = 继续粗体)。
-  /// - link 例外:链接尾打字长出链接是公认反直觉(ProseMirror link
-  ///   inclusive:false 同款);
-  /// - 带 attr 的 mark(size/color/bgcolor)例外:延伸会与后续同 kind
-  ///   不同 attr 的区间重叠(破坏"同 kind 不重叠"不变量),且延伸出的
-  ///   字号/颜色未必是用户意图。
-  /// - inlineCode **包含**:ProseMirror basic schema 的 code mark 默认
-  ///   inclusive,Typora/Vditor 同款 —— 代码尾打字继续在代码内,退出
-  ///   走右移跨界。曾按"代码尾打字退出"排除,实测造成 ir 下 code 无
-  ///   内侧停位:光标到不了末字符内侧、code 内打字光标蹦到闭 \` 之后。
-  static bool isInclusiveMark(MarkSpan m) =>
-      m.attr == null && m.kind != MarkKind.link;
-
   EditableTextContent insert(
     int offset,
     String inserted, {
     bool extendMarksAtEnd = false,
+    bool extendAttrMarksAtEnd = true,
     bool extendMarksAtStart = false,
   }) {
     assert(offset >= 0 && offset <= text.length);
@@ -1040,7 +1225,10 @@ class EditableTextContent {
         // 打字路径([extendMarksAtEnd]):恰在 mark 末端插入时,inclusive
         // kind 延伸覆盖插入段 —— 与 marksAt(工具栏活跃态探测 offset-1)
         // 口径一致,也让显形态"最后一个字符后打字仍在格式内"成立。
-        if (extendMarksAtEnd && m.end == offset && isInclusiveMark(m)) {
+        if (extendMarksAtEnd &&
+            m.end == offset &&
+            isInclusiveMark(m) &&
+            (extendAttrMarksAtEnd || !m.kind.requiresAttr)) {
           span = m.copyWith(end: m.end + len);
         } else {
           span = m;
@@ -1058,7 +1246,8 @@ class EditableTextContent {
       } else {
         span = m.copyWith(end: m.end + len);
       }
-      newMarks.add(_syncSelfLinkedAttr(m, span, newText));
+      final synced = _syncSelfLinkedAttr(m, span, newText);
+      if (synced != null) newMarks.add(synced);
     }
     return EditableTextContent(
       text: newText,
@@ -1073,13 +1262,42 @@ class EditableTextContent {
     );
   }
 
-  /// 「文本即链接」的 link mark:改文字时把 href 一起改掉。
+  static final _explicitLinkSchemePattern = RegExp(
+    r'^(?:[a-zA-Z][a-zA-Z0-9+.-]*://|mailto:)',
+    caseSensitive: false,
+  );
+  static final _schemeUrlPattern = RegExp(
+    r'^[a-zA-Z][a-zA-Z0-9+.-]*://[^\s/][^\s]*$',
+  );
+  static final _emailAutoLinkPattern = RegExp(
+    r'^(?:mailto:)?[^\s@]+@[^\s@]+\.[^\s@]+$',
+    caseSensitive: false,
+  );
+  static final _bareDomainAutoLinkPattern = RegExp(
+    r'^[^\s./:@?#]+(?:\.[^\s./:@?#]+)+(?::\d+)?(?:[/?#][^\s]*)?$',
+  );
+
+  /// 校验编辑后的裸自动链接文本是否仍为合法 URL 或邮箱形态。
+  static bool _isValidBareAutoLinkText(String slice) {
+    if (slice.isEmpty ||
+        slice.contains(kAtomChar) ||
+        RegExp(r'\s').hasMatch(slice)) {
+      return false;
+    }
+    return _schemeUrlPattern.hasMatch(slice) ||
+        _emailAutoLinkPattern.hasMatch(slice) ||
+        _bareDomainAutoLinkPattern.hasMatch(slice);
+  }
+
+  /// 「文本即链接」的 link mark:改文字时把 href 一起改掉；若编辑后的文本
+  /// 不再是合法的 URL/邮箱形态（如插入空格或改为普通词），返回 `null`
+  /// 由调用方移除该链接（自动褪链）。
   ///
   /// 裸链接(粘贴进来的 URL)的锚文本**就是** href。只改文字不改 attr,
   /// 切到源码就是 `[改过的文字](原地址)` —— 显示一个地址、跳另一个
   /// (真机复现:在编辑器里删掉链接文字末尾的 `?u=xxx`,href 纹丝不动)。
   /// 判据取**编辑前**是否相等:本来就是自定义文案的链接不受影响。
-  MarkSpan _syncSelfLinkedAttr(MarkSpan old, MarkSpan next, String newText) {
+  MarkSpan? _syncSelfLinkedAttr(MarkSpan old, MarkSpan next, String newText) {
     if (old.kind != MarkKind.link || old.isAutoLink == false) return next;
     final os = old.start.clamp(0, text.length);
     final oe = old.end.clamp(os, text.length);
@@ -1092,13 +1310,17 @@ class EditableTextContent {
     final ne = next.end.clamp(ns, newText.length);
     final slice = newText.substring(ns, ne);
     final previous = text.substring(os, oe);
+    if (slice.isEmpty) return null;
     // 段落别处输入或格式物化只会平移区间，不能改写未编辑的目标。
-    if (slice.isEmpty || slice == previous) return next;
+    if (slice == previous) return next;
+    if (!_isValidBareAutoLinkText(slice)) return null;
     var target = encodeLinkTarget(slice);
-    for (final scheme in const ['http://', 'mailto:']) {
-      if (old.attr!.startsWith(scheme) && !previous.startsWith(scheme)) {
-        target = '$scheme$target';
-        break;
+    if (!_explicitLinkSchemePattern.hasMatch(slice)) {
+      for (final scheme in const ['http://', 'mailto:']) {
+        if (old.attr!.startsWith(scheme) && !previous.startsWith(scheme)) {
+          target = '$scheme$target';
+          break;
+        }
       }
     }
     return MarkSpan(
@@ -1122,6 +1344,20 @@ class EditableTextContent {
     );
   }
 
+  /// 原位替换 [offset] 处的原子身份，保留文本、全部外层 marks 与 softBreaks。
+  EditableTextContent replaceAtom(int offset, InlineNode newAtom) {
+    assert(
+      offset >= 0 && offset < text.length && atoms.containsKey(offset),
+      'replaceAtom 必须指向已存在的原子位置',
+    );
+    return EditableTextContent(
+      text: text,
+      marks: marks,
+      atoms: {...atoms, offset: newAtom},
+      softBreaks: softBreaks,
+    );
+  }
+
   /// 删除 `[start, end)` 区间(区间内的原子随之消失)。
   EditableTextContent delete(int start, int end) {
     assert(start >= 0 && end <= text.length && start <= end);
@@ -1136,7 +1372,10 @@ class EditableTextContent {
           : (m.start >= end ? m.start - len : start);
       final ne = m.end <= start ? m.end : (m.end >= end ? m.end - len : start);
       final span = m.copyWith(start: ns, end: ne);
-      if (!span.isEmpty) newMarks.add(_syncSelfLinkedAttr(m, span, newText));
+      if (!span.isEmpty) {
+        final synced = _syncSelfLinkedAttr(m, span, newText);
+        if (synced != null) newMarks.add(synced);
+      }
     }
     return EditableTextContent(
       text: newText,
@@ -1162,6 +1401,13 @@ class EditableTextContent {
     return delete(end, text.length).delete(0, start);
   }
 
+  EditableTextContent _withMarks(List<MarkSpan> updated) => EditableTextContent(
+        text: text,
+        marks: updated,
+        atoms: atoms,
+        softBreaks: softBreaks,
+      );
+
   /// 替换 `[start, end)` 为 [replacement](IME composing 更新的主路径)。
   ///
   /// **覆盖整个被替换区间的 mark 延续到替换文本**(主流编辑器语义:
@@ -1174,6 +1420,7 @@ class EditableTextContent {
     int end,
     String replacement, {
     bool extendMarksAtEnd = false,
+    bool extendAttrMarksAtEnd = true,
     bool extendMarksAtStart = false,
   }) {
     if (start == end) {
@@ -1182,6 +1429,7 @@ class EditableTextContent {
         start,
         replacement,
         extendMarksAtEnd: extendMarksAtEnd,
+        extendAttrMarksAtEnd: extendAttrMarksAtEnd,
         extendMarksAtStart: extendMarksAtStart,
       );
     }
@@ -1191,8 +1439,15 @@ class EditableTextContent {
               if (m.start <= start && m.end >= end) m,
           ]
         : const <MarkSpan>[];
-    var out = delete(start, end).insert(start, replacement);
+    // 单个按键和外层组合键可能同时覆盖选区。先取出，替换后按原边界
+    // 分别恢复，避免 applyMark 合并嵌套范围或拆开改了首尾的键名。
+    final separate = carried.where((m) => !m.kind.mergesAdjacent);
+    final base = separate.isEmpty
+        ? this
+        : _withMarks([for (final m in marks) if (!separate.contains(m)) m]);
+    var out = base.delete(start, end).insert(start, replacement);
     for (final m in carried) {
+      if (!m.kind.mergesAdjacent) continue;
       // 「文本即链接」的裸链接整段重建:delete+insert 各自按**自己当时
       // 覆盖的切片**联动 attr,拼不回一个整体 —— 若 carried 段再按旧
       // attr 罩回去,一个视觉链接会碎成两三段不同 href 的 mark。改为
@@ -1200,26 +1455,25 @@ class EditableTextContent {
       // 顺带把 flank 上各自联动出的局部 attr 统一掉)。
       if (isBareLink(m)) {
         final newEnd = m.end - (end - start) + replacement.length;
-        final updated =
-            _syncSelfLinkedAttr(m, m.copyWith(end: newEnd), out.text);
-        out = out.applyMark(
-          m.start,
-          newEnd,
-          m.kind,
-          attr: updated.attr,
-          isAutoLink: m.isAutoLink,
-        );
+        final updated = _syncSelfLinkedAttr(
+            m, m.copyWith(end: newEnd), out.text);
+        if (updated == null) {
+          out = out.removeMark(m.start, newEnd, m.kind);
+        } else {
+          out = out.applyMark(m.start, newEnd, m.kind,
+              attr: updated.attr, isAutoLink: m.isAutoLink);
+        }
         continue;
       }
-      out = out.applyMark(
-        start,
-        start + replacement.length,
-        m.kind,
-        attr: m.attr,
-        isAutoLink: m.isAutoLink,
-      );
+      out = out.applyMark(start, start + replacement.length, m.kind,
+          attr: m.attr, isAutoLink: m.isAutoLink);
     }
-    return out;
+    if (separate.isEmpty) return out;
+    final delta = replacement.length - (end - start);
+    return out._withMarks([
+      ...out.marks,
+      for (final m in separate) m.copyWith(end: m.end + delta),
+    ]);
   }
 
   /// 在 [offset] 处切成两半(回车分段)。
@@ -1278,42 +1532,32 @@ class EditableTextContent {
 
   /// 对 `[start, end)` 应用 [kind](幂等;与既有区间合并归一)。
   ///
-  /// [attr]:link 的 href / textColor 的颜色原文。合并只发生在
-  /// **同 kind 同 attr** 之间 —— 相邻两个不同 href 的链接不吞并。
-  /// 施加带 attr 的 mark 前先移除区间上同 kind 异 attr 的旧区间
-  /// (改链接 = 覆盖旧链接;改色 = 覆盖旧色)。
-  EditableTextContent applyMark(
-    int start,
-    int end,
-    MarkKind kind, {
-    String? attr,
-    bool? isAutoLink,
-  }) {
+  /// [attr]:link 的 href。合并只发生在**同 kind 同 attr** 之间 ——
+  /// 相邻两个不同 href 的链接不吞并。施加带 attr 的 mark 前先移除
+  /// 区间上同 kind 异 attr 的旧区间(改链接 = 覆盖旧链接)。
+  EditableTextContent applyMark(int start, int end, MarkKind kind,
+      {String? attr, bool? isAutoLink}) {
     assert(start >= 0 && end <= text.length && start <= end);
     if (start == end) return this;
-    // 先清区间上同 kind 异 attr 的部分:link 全清(历史行为);
-    // 其他带 attr 的 mark(textColor…)只清异 attr 段 —— 同 attr
-    // 照常走下面的合并路径。
+    // 先清区间上同 kind 异 attr 的部分(removeMark 全清后重加同 attr 的)
     var base = this;
-    if (kind == MarkKind.link) {
+    if (kind == MarkKind.link || kind == MarkKind.textColor ||
+        kind == MarkKind.bgColor) {
       base = base.removeMark(start, end, kind);
-    } else if (attr != null) {
-      base = base.removeMark(start, end, kind, exceptAttr: attr);
     }
     final same = <MarkSpan>[];
     final others = <MarkSpan>[];
     for (final m in base.marks) {
       (m.kind == kind && m.attr == attr && m.isAutoLink == isAutoLink
-              ? same
-              : others)
-          .add(m);
+          ? same : others).add(m);
     }
     // 与 [start,end) 相交/相邻的同 kind 同 attr 区间合并成一条
     var ns = start;
     var ne = end;
     final keep = <MarkSpan>[];
     for (final m in same) {
-      if (m.end < ns || m.start > ne) {
+      if (m.end < ns || m.start > ne ||
+          (!kind.mergesAdjacent && (m.end == ns || m.start == ne))) {
         keep.add(m);
       } else {
         if (m.start < ns) ns = m.start;
@@ -1325,52 +1569,42 @@ class EditableTextContent {
       marks: [
         ...others,
         ...keep,
-        MarkSpan(
-          start: ns,
-          end: ne,
-          kind: kind,
-          attr: attr,
-          isAutoLink: isAutoLink,
-        ),
+        MarkSpan(start: ns, end: ne, kind: kind, attr: attr,
+            isAutoLink: isAutoLink),
       ],
       atoms: atoms,
       softBreaks: softBreaks,
     );
   }
 
-  /// 从 `[start, end)` 移除 [kind](区间切分)。[exceptAttr] 指定
-  /// 跳过不移的同 attr 区间(applyMark 覆盖异 attr 旧值时用)。
-  EditableTextContent removeMark(
-    int start,
-    int end,
-    MarkKind kind, {
-    String? exceptAttr,
-  }) {
+  /// 从 `[start, end)` 移除 [kind](区间切分)。
+  EditableTextContent removeMark(int start, int end, MarkKind kind) {
     assert(start >= 0 && end <= text.length && start <= end);
     if (start == end) return this;
     final newMarks = <MarkSpan>[];
     for (final m in marks) {
-      if (m.kind != kind ||
-          (exceptAttr != null && m.attr == exceptAttr) ||
-          m.end <= start ||
-          m.start >= end) {
+      if (m.kind != kind || m.end <= start || m.start >= end) {
         newMarks.add(m);
         continue;
       }
-      // 相交:留两侧残段
+      // 相交:留两侧残段;若移除的是裸自动链接，重算残段 href（不合法则自动褪链）。
       if (m.start < start) {
-        newMarks.add(m.copyWith(end: start));
+        final left = m.copyWith(end: start);
+        final synced = kind == MarkKind.link
+            ? _syncSelfLinkedAttr(m, left, text)
+            : left;
+        if (synced != null) newMarks.add(synced);
       }
       if (m.end > end) {
-        newMarks.add(m.copyWith(start: end));
+        final right = m.copyWith(start: end);
+        final synced = kind == MarkKind.link
+            ? _syncSelfLinkedAttr(m, right, text)
+            : right;
+        if (synced != null) newMarks.add(synced);
       }
     }
-    return EditableTextContent(
-      text: text,
-      marks: newMarks,
-      atoms: atoms,
-      softBreaks: softBreaks,
-    );
+    return EditableTextContent(text: text, marks: newMarks, atoms: atoms,
+        softBreaks: softBreaks);
   }
 
   /// toggle:全覆盖 → 移除;否则 → 补齐(主流编辑器语义)。
@@ -1380,15 +1614,15 @@ class EditableTextContent {
           : applyMark(start, end, kind);
 
   /// 对 `[start, end)` 精确设置 marks 集合(pending style 应用:
-  /// 先清区间上全部 kind,再施加 [kinds])。
+  /// 先清区间上全部无属性 kind,再施加 [kinds])。
   ///
-  /// **link 不参与**:pending 机制不带 attr,applyMark(link) 会产
-  /// href=null 的坏链接;链接中间打字的延续由 [insert] 的区间拉伸
-  /// 天然保证,边界打字不延续(主流编辑器语义)。
+  /// **带 attr 的样式不参与**（由 [MarkKindProperties.requiresAttr] 穷尽推导）：
+  /// pending 机制不带 attr，`applyMark` 会产 `attr == null` 的脏区间或挖空既有属性区间；
+  /// 其内部打字的延续由 [insert] 的区间拉伸天然保证，边界打字不延续。
   EditableTextContent applyExactMarks(int start, int end, Set<MarkKind> kinds) {
     var c = this;
     for (final kind in MarkKind.values) {
-      if (kind == MarkKind.link) continue;
+      if (kind.requiresAttr) continue;
       c = kinds.contains(kind)
           ? c.applyMark(start, end, kind)
           : c.removeMark(start, end, kind);
@@ -1397,8 +1631,8 @@ class EditableTextContent {
   }
 
   /// [offset] 光标处的"当前样式集"(pending 初值/工具栏高亮):
-  /// 取光标**前一个字符**上的 marks(行首取后一个);原子字符视为无样式。
-  /// link 不计入(不参与 pending,见 [applyExactMarks])。
+  /// 取光标**前一个字符**上的无属性 marks(行首取后一个);原子字符视为无样式。
+  /// 带 attr 的样式不计入(不参与 pending,见 [applyExactMarks])。
   Set<MarkKind> marksAt(int offset) {
     assert(offset >= 0 && offset <= text.length);
     if (text.isEmpty) return const {};
@@ -1406,8 +1640,7 @@ class EditableTextContent {
     if (isAtomAt(probe)) return const {};
     return {
       for (final m in marks)
-        if (m.kind != MarkKind.link && m.start <= probe && probe < m.end)
-          m.kind,
+        if (!m.kind.requiresAttr && m.start <= probe && probe < m.end) m.kind,
     };
   }
 
@@ -1459,7 +1692,6 @@ class EditableTextContent {
       );
 
   @override
-  String toString() =>
-      'EditableTextContent(${text.length} chars, '
-      '${marks.length} marks,${atoms.length} atoms)';
+  String toString() => 'EditableTextContent(${text.length} chars, '
+      '${marks.length} marks, ${atoms.length} atoms)';
 }

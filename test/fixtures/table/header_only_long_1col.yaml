@@ -1,0 +1,10 @@
+source: https://example.com/t/sample/1/tb6
+fetched_at: 2026-12-11
+primary_node: table
+also_contains: []
+edge_case: true
+notes: |
+  单列仅含 thead、无 tbody 的长文本 Markdown 表格(| 长文 |\n|----|)。
+  对齐网页端极简横线表风格:按视口可用宽度自然铺满换行,表头加粗,无灰底外框与多余分隔线。
+sanitized: true
+sha256: f73162aa6ca595c1c8d30f329ea3a7e0c286a9a731e51c5d6b6f831343bc6074

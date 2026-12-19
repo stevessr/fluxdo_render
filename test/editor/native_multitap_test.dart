@@ -1,3 +1,4 @@
+import 'package:cupertino_ui/cupertino_ui.dart' show CupertinoTextMagnifier;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
@@ -137,16 +138,24 @@ void main() {
       ],
     )..mode = EditorMode.ir;
     final h = await mount(tester, native: false, initialState: state);
+    final revBefore = state.docRevision;
     final point = h.point(0, 7);
     await tester.tapAt(point, kind: PointerDeviceKind.mouse);
     await tester.pump(const Duration(milliseconds: 70));
-    expect(state.textBlockById('text')!.content.text, contains('**bold**'));
+    // 混合路线 B' + 100ms 点击冻结窗：纯点击零写 L1，活跃源缓冲已派生 '**bold**'，
+    // 70ms 内视觉冻结不顶跑文字，第二击双击精准命中逻辑词 'bold'。
+    expect(state.textBlockById('text')!.content.text, 'hello bold after');
+    expect(state.docRevision, revBefore);
+    expect(
+      state.displayBlockFor(state.textBlockById('text')!).content.text,
+      contains('**bold**'),
+    );
     await tester.tapAt(point, kind: PointerDeviceKind.mouse);
     await tester.pump(const Duration(milliseconds: 70));
     final selection = state.normalizedSelection()!;
     expect(
       state
-          .textBlockById('text')!
+          .displayBlockFor(state.textBlockById('text')!)
           .content
           .text
           .substring(selection.$1.offset, selection.$2.offset),
@@ -156,9 +165,14 @@ void main() {
     await tester.pump();
     expect(state.textBlockById('text')!.content.text, 'hello bold after');
     expect(
+      state.displayBlockFor(state.textBlockById('text')!).content.text,
+      'hello bold after',
+    );
+    expect(
       state.textBlockById('text')!.content.marks.single.kind,
       MarkKind.strong,
     );
+    expect(state.docRevision, revBefore);
     expect(state.canUndo, isFalse);
     await h.close();
   });
@@ -416,6 +430,30 @@ void main() {
 
         parityTest('手机长按与拖动按聚焦状态对齐原生', (tester) async {
           for (final focused in [false, true]) {
+            if (platform == TargetPlatform.iOS && !focused) {
+              // WP2-2C：iOS 未聚焦长按正文直接落精确折叠光标并弹出放大镜，拖动实时跟随，松手收起。
+              final h = await mount(tester, native: false);
+              final g = await tester.startGesture(
+                h.point(0, 7),
+                kind: PointerDeviceKind.touch,
+              );
+              await tester.pump(const Duration(milliseconds: 600));
+              final start = (h.selection.baseOffset, h.selection.extentOffset);
+              expect(start.$1, start.$2, reason: 'iOS 未聚焦长按落折叠光标');
+              expect(start.$1, inInclusiveRange(6, 8));
+              expect(find.byType(CupertinoTextMagnifier), findsOneWidget);
+              await g.moveTo(h.point(1, 10));
+              await tester.pump(const Duration(milliseconds: 30));
+              final moved = (h.selection.baseOffset, h.selection.extentOffset);
+              expect(moved.$1, moved.$2, reason: 'iOS 长按拖动保持折叠光标跟随');
+              expect(moved.$1, greaterThan(start.$1));
+              expect(find.byType(CupertinoTextMagnifier), findsOneWidget);
+              await g.up();
+              await tester.pumpAndSettle();
+              expect(find.byType(CupertinoTextMagnifier), findsNothing);
+              await h.close();
+              continue;
+            }
             final expected = <(int, int)>[];
             for (final native in [true, false]) {
               final h = await mount(tester, native: native);

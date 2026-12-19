@@ -23,6 +23,79 @@ class BlockRange {
   bool get isEmpty => start >= end;
 }
 
+/// 计算单个块 [id] 在 [selection] 中的渲染偏移区间 `[start, end)`（O(1) 无排序）。
+///
+/// 语义与从 [expandSelection] 结果中查找该块完全一致：
+/// - 先验证两个端点与本块 [id] 均已登记在逻辑块表（允许端点块已滚出视口回收）；
+/// - 按 `(chunkIndex, docOrder)`（同块再按 renderOffset）规范化起止端点；
+/// - 首末块截断、中间块整段 `[0, renderLength)`、单块同时应用两端边界；
+/// - 统一按本块逻辑 `projection.renderLength` clamp，空区间返回 null。
+BlockRange? blockRangeInSelection(
+  SelectionRegistry registry,
+  DocumentSelection selection,
+  SelectableBlockId id,
+) {
+  final block = registry.logicalById(id);
+  if (block == null) return null;
+  if (registry.logicalById(selection.base.blockId) == null ||
+      registry.logicalById(selection.extent.blockId) == null) {
+    return null;
+  }
+
+  final baseId = selection.base.blockId;
+  final extentId = selection.extent.blockId;
+  final baseVsExtent = baseId.compareTo(extentId);
+  final baseFirst =
+      baseVsExtent < 0 ||
+      (baseVsExtent == 0 &&
+          selection.base.renderOffset <= selection.extent.renderOffset);
+
+  final SelectableBlockId startId;
+  final int startOffset;
+  final SelectableBlockId endId;
+  final int endOffset;
+  if (baseFirst) {
+    startId = baseId;
+    startOffset = selection.base.renderOffset;
+    endId = extentId;
+    endOffset = selection.extent.renderOffset;
+  } else {
+    startId = extentId;
+    startOffset = selection.extent.renderOffset;
+    endId = baseId;
+    endOffset = selection.base.renderOffset;
+  }
+
+  final cmpStart = id.compareTo(startId);
+  if (cmpStart < 0) return null;
+  final cmpEnd = id.compareTo(endId);
+  if (cmpEnd > 0) return null;
+
+  final len = block.projection.renderLength;
+  final s = cmpStart == 0 ? startOffset : 0;
+  final e = cmpEnd == 0 ? endOffset : len;
+  final cs = s.clamp(0, len);
+  final ce = e.clamp(0, len);
+  if (cs >= ce) return null;
+  return BlockRange(block.id, block.projection, cs, ce);
+}
+
+int _binarySearchLogicalBlock(List<LogicalBlock> order, SelectableBlockId id) {
+  var low = 0;
+  var high = order.length - 1;
+  while (low <= high) {
+    final mid = (low + high) >>> 1;
+    final cmp = order[mid].id.compareTo(id);
+    if (cmp == 0) return mid;
+    if (cmp < 0) {
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return -1;
+}
+
 /// 按文档/视觉序展开 selection,返回涉及的每个块及其渲染偏移区间。
 ///
 /// 单块选区:返回该块一段(start/end 按 renderOffset 排序)。
@@ -32,18 +105,15 @@ List<BlockRange> expandSelection(
   SelectionRegistry registry,
   DocumentSelection selection,
 ) {
+  if (registry.logicalById(selection.base.blockId) == null ||
+      registry.logicalById(selection.extent.blockId) == null) {
+    return const [];
+  }
   final order = registry.orderedBlocks();
   if (order.isEmpty) return const [];
 
-  int indexOf(SelectableBlockId id) {
-    for (var i = 0; i < order.length; i++) {
-      if (order[i].id == id) return i;
-    }
-    return -1;
-  }
-
-  final baseIdx = indexOf(selection.base.blockId);
-  final extentIdx = indexOf(selection.extent.blockId);
+  final baseIdx = _binarySearchLogicalBlock(order, selection.base.blockId);
+  final extentIdx = _binarySearchLogicalBlock(order, selection.extent.blockId);
   if (baseIdx < 0 || extentIdx < 0) return const [];
 
   // 归一化:确定文档序上的 (startIdx, startOffset) → (endIdx, endOffset)

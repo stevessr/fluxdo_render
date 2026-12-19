@@ -118,6 +118,34 @@ void main() {
     expect(state.blocks.map((block) => block.id), ['b', 'c']);
   });
 
+  test('删除引用内非首行优先落回同容器上一行末尾，不跳出到外部下一行', () {
+    final state = EditorState(
+      blocks: [
+        TextBlock(
+          id: 'q1',
+          content: EditableTextContent(text: '引用第一行'),
+          containers: const [quote],
+        ),
+        TextBlock(
+          id: 'q2',
+          content: EditableTextContent(text: '引用第二行'),
+          containers: const [quote],
+        ),
+        TextBlock(
+          id: 'out',
+          content: EditableTextContent(text: '外部下一行'),
+        ),
+      ],
+    );
+    addTearDown(state.dispose);
+    expect(deleteEditorObject(state, const EditorBlockTarget('q2')), isTrue);
+    expect(state.blocks.map((b) => b.id), ['q1', 'out']);
+    expect(
+      state.selection,
+      const EditorSelection.collapsed(EditorPosition(blockId: 'q1', offset: 5)),
+    );
+  });
+
   test('网格子图复制与删除只作用于子图，过期目标不会误删其他图片', () {
     final state = EditorState(
       blocks: [

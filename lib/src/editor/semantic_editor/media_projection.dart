@@ -6,10 +6,12 @@ bool _validMediaFields(Map<String, dynamic> fields) {
   for (final key in ['src', 'origSrc', 'poster']) {
     final value = fields[key];
     if (value == null && key != 'src') continue;
-    if (value is! String || value.trim().isEmpty) return false;
-    final uri = Uri.tryParse(value.trim());
-    if (uri == null ||
-        (uri.hasScheme && !{'http', 'https', 'upload'}.contains(uri.scheme))) {
+    if (value is! String ||
+        !isSafeSemanticUrl(
+          value,
+          allowedSchemes: defaultSafeMediaSchemes,
+          requireValidUri: true,
+        )) {
       return false;
     }
   }

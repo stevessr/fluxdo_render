@@ -50,6 +50,26 @@ typedef CodeBlockBuilder = Widget? Function(
   CodeBlockNode node,
 );
 
+/// 为代码块正文挂接自研字符级选区的包装器。
+///
+/// 宿主自定义代码块卡片外壳（见 [CodeBlockCardBuilder]）时调用此回调包住代码文本组件，
+/// 即可保留字符级跨块选区、可视区裁剪与 Markdown 导出，无需子包暴露内部选区实现。
+typedef CodeBlockSelectableWrapper = Widget Function({
+  GlobalKey? clipBoundsKey,
+  required Widget child,
+});
+
+/// 代码块自定义卡片外壳 builder（保留字符级选区）。
+///
+/// 返回非 null 时替代子包默认代码块外壳（灰底 + 顶栏 + 行号 + 滚动），
+/// 返回 null 时走默认外壳。区别于整块原子化的 [CodeBlockBuilder]（如 mermaid 图表）。
+typedef CodeBlockCardBuilder = Widget? Function(
+  BuildContext context,
+  CodeBlockNode node,
+  CodeBlockSelectableWrapper wrapSelectable,
+  CodeBlockHighlighter highlighter,
+);
+
 /// 默认 highlighter —— 纯 monospace Text,无颜色。
 ///
 /// 主项目接入时**应该**注入自定义 highlighter(highlight.js + mermaid)。

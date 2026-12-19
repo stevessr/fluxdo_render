@@ -11,6 +11,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fluxdo_render/editor.dart';
 import 'package:fluxdo_render/fluxdo_render.dart';
 
+import '../test_text_finders.dart';
+
 Future<(ScrollController, EditorState)> pumpMobile(
   WidgetTester tester, {
   List<String> paragraphs = const ['hello world foo', 'second paragraph here'],
@@ -69,8 +71,11 @@ void main() {
   testWidgets('长按 = 选词 + 手柄 + 动作条;触摸后收 UI', (tester) async {
     final (_, state) = await pumpMobile(tester);
     // 长按 "world"(首段中间词)
-    final para = tester.getRect(find.textContaining('hello').first);
-    final target = Offset(para.left + 90, para.center.dy);
+    final paragraph = textGeometryAt(tester);
+    final wordBox = paragraph.getBoxesForSelection(
+      const TextSelection(baseOffset: 6, extentOffset: 11),
+    ).single;
+    final target = paragraph.renderBox.localToGlobal(wordBox.toRect().center);
 
     final g = await tester.startGesture(target,
         kind: PointerDeviceKind.touch);

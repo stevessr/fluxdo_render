@@ -50,9 +50,12 @@ abstract class SelectableBlockHandle {
   Rect? globalRect() {
     final g = geometry;
     if (g == null || !g.isLive) return null;
-    final origin = g.renderBox.localToGlobal(Offset.zero);
-    // keepAlive 保活但移出视口的块可能无有效 paint 变换 → localToGlobal 出
-    // NaN/Infinity。这种几何无效,不能进视觉序/选区(否则 toolbar 定位 NaN 崩)。
+    final transform = g.renderBox.getTransformTo(null);
+    // keepAlive 保活但移出视口的 Sliver 子项在 applyPaintTransform 中会被
+    // transform.setZero() 清零(storage[15] == 0),此时 localToGlobal 会退化成
+    // (0, 0) 而非 NaN,必须排除以免污染命中/视觉序/边界判断。
+    if (transform.storage[15] == 0.0) return null;
+    final origin = MatrixUtils.transformPoint(transform, Offset.zero);
     if (!origin.dx.isFinite || !origin.dy.isFinite) return null;
     final raw = origin & g.renderBox.size;
     final clip = clipBoundsGetter?.call();

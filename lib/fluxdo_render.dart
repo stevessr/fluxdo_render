@@ -14,7 +14,8 @@ export 'src/chunk/html_chunker.dart';
 export 'src/config/render_config.dart';
 export 'src/config/render_palette.dart';
 export 'src/config/render_shapes.dart';
-export 'src/config/render_style.dart';
+export 'src/config/render_style.dart' hide fontWeightAxisMapHash;
+export 'src/config/typography_spec.dart';
 export 'src/dev/fixtures_index.dart';
 export 'src/dev/fixtures_index.g.dart';
 export 'src/flatten/flatten_cache.dart';
@@ -33,6 +34,7 @@ export 'src/render/audio_handler.dart';
 export 'src/render/cached_paragraph_text.dart'
     show ParagraphLayoutCache, CachedParagraphText;
 export 'src/render/glyph_prebaker.dart' show GlyphPrebaker;
+export 'src/widget/scroll_replay.dart' show ScrollReplayScope;
 export 'src/render/paragraph_warmup.dart'
     show
         ParagraphWarmup,
@@ -40,8 +42,10 @@ export 'src/render/paragraph_warmup.dart'
         ParagraphWarmupScope,
         ParagraphWarmupStyle,
         ParagraphWarmupTracker,
+        TableWarmupCursor,
         WarmupContext;
 export 'src/render/spoiler_effect.dart' show SpoilerShader;
+export 'src/render/table_background_scope.dart';
 export 'src/render/video_handler.dart';
 export 'src/render/image_handler.dart';
 export 'src/render/inline_span_text.dart';
@@ -58,9 +62,18 @@ export 'src/render/poll_handler.dart';
 export 'src/render/quote_avatar_handler.dart';
 export 'src/render/quote_card.dart';
 export 'src/render/svg_handler.dart';
+export 'src/selection/block_text_geometry.dart' show BlockTextGeometry;
 export 'src/selection/selection_coordinator.dart' show SelectionCoordinator;
 export 'src/selection/selection_data.dart';
 export 'src/selection/selection_scope.dart' show SelectionScope;
+export 'src/selection/selection_viewport_insets.dart'
+    show SelectionViewportInsetsScope;
 export 'src/widget/fluxdo_render.dart';
 export 'src/widget/heading_anchor.dart';
+export 'src/widget/render_interaction_state.dart'
+    show
+        RenderInteractionScope,
+        RenderInteractionState,
+        RenderScrollOffset,
+        RenderStateSlot;
 export 'src/widget/screenshot_mode.dart';

@@ -17,6 +17,8 @@
 /// 图片组内单图支持移出、删除和重排；追加图片按组标识提交，不依赖光标。
 library;
 
+import 'package:flutter/foundation.dart' show listEquals;
+
 import '../../node/node.dart';
 import 'editable_text_content.dart';
 import 'editor_state.dart';
@@ -28,25 +30,42 @@ bool addImageAtomToGrid(EditorState state, String blockId, int offset) {
   if (i < 0) return false;
   final block = state.blocks[i];
   if (block is! TextBlock) return false;
-  final img = block.content.atoms[offset];
+  var resolvedOffset = offset;
+  var img = block.content.atoms[resolvedOffset];
+  if (img is! ImageRun && state.mode == EditorMode.ir) {
+    final display = state.displayBlockFor(block);
+    if (!identical(display, block) && display.content.atoms[offset] is ImageRun) {
+      resolvedOffset = state
+          .toFoldedPosition(EditorPosition(blockId: blockId, offset: offset))
+          .offset;
+      img = block.content.atoms[resolvedOffset];
+    }
+  }
   if (img is! ImageRun) return false;
 
-  final removed = block.content.delete(offset, offset + 1);
-  // 删原子后是否还有实际内容(纯空段丢弃;非段落属性/容器帧保留块)
-  final textRemains =
-      removed.length > 0 || !block.isParagraph || block.containers.isNotEmpty;
+  final foldedOffset = state
+      .toFoldedPosition(
+        EditorPosition(blockId: blockId, offset: resolvedOffset),
+        blocks: state.blocks,
+      )
+      .offset;
+  final removed = block.content.delete(resolvedOffset, resolvedOffset + 1);
+  // 删原子后是否还有实际内容（纯空段丢弃；非段落属性如标题/列表项保留块；
+  // 同容器邻网格合并时由网格本身保活父容器，不再留下多余空段）。
+  final textRemains = removed.length > 0 || !block.isParagraph;
 
   EditorSelection selectIsland(String id) => EditorSelection(
     base: EditorPosition(blockId: id, offset: 0),
     extent: EditorPosition(blockId: id, offset: 1),
   );
 
-  // ---- 分支 1:前邻是 grid 岛 → append ----
+  // ---- 分支 1:前邻是同容器 grid 岛 → append（严禁跨容器误吸外部网格）----
   final prev = i > 0 ? state.blocks[i - 1] : null;
-  if (prev is IslandBlock && prev.node is ImageGridNode) {
+  if (prev is IslandBlock &&
+      prev.node is ImageGridNode &&
+      listEquals(prev.containers, block.containers)) {
     final grid = prev.node as ImageGridNode;
-    final newGrid = IslandBlock(
-      id: prev.id,
+    final newGrid = prev.copyWith(
       node: ImageGridNode(
         id: grid.id,
         images: [...grid.images, img],
@@ -54,19 +73,33 @@ bool addImageAtomToGrid(EditorState state, String blockId, int offset) {
         mode: grid.mode,
       ),
     );
-    state.replaceBlockRange(i - 1, i, [
+    final replacement = <EditorBlock>[
       newGrid,
       if (textRemains) block.copyWith(content: removed),
-    ], selection: selectIsland(newGrid.id));
+    ];
+    state.replaceBlockRange(
+      i - 1,
+      i,
+      replacement,
+      selection: selectIsland(newGrid.id),
+      intent: EditorStructureIntent(
+        'addImageAtomToGrid',
+        startBlockId: block.id,
+        startOffset: foldedOffset,
+        endBlockId: newGrid.id,
+        fragment: replacement,
+      ),
+    );
     return true;
   }
 
-  // ---- 分支 2:后邻是 grid 岛 → prepend ----
+  // ---- 分支 2:后邻是同容器 grid 岛 → prepend（严禁跨容器误吸外部网格）----
   final next = i + 1 < state.blocks.length ? state.blocks[i + 1] : null;
-  if (next is IslandBlock && next.node is ImageGridNode) {
+  if (next is IslandBlock &&
+      next.node is ImageGridNode &&
+      listEquals(next.containers, block.containers)) {
     final grid = next.node as ImageGridNode;
-    final newGrid = IslandBlock(
-      id: next.id,
+    final newGrid = next.copyWith(
       node: ImageGridNode(
         id: grid.id,
         images: [img, ...grid.images],
@@ -74,21 +107,35 @@ bool addImageAtomToGrid(EditorState state, String blockId, int offset) {
         mode: grid.mode,
       ),
     );
-    state.replaceBlockRange(i, i + 1, [
+    final replacement = <EditorBlock>[
       if (textRemains) block.copyWith(content: removed),
       newGrid,
-    ], selection: selectIsland(newGrid.id));
+    ];
+    state.replaceBlockRange(
+      i,
+      i + 1,
+      replacement,
+      selection: selectIsland(newGrid.id),
+      intent: EditorStructureIntent(
+        'addImageAtomToGrid',
+        startBlockId: block.id,
+        startOffset: foldedOffset,
+        endBlockId: newGrid.id,
+        fragment: replacement,
+      ),
+    );
     return true;
   }
 
   // ---- 分支 3:原地新建单图 grid 岛,段按原子位切三段 ----
-  final (before, after) = removed.split(offset);
+  final (before, after) = removed.split(resolvedOffset);
   final islandId = state.nextBlockId();
   final newGrid = IslandBlock(
     id: islandId,
     node: ImageGridNode(id: 'b_grid_$islandId', images: [img]),
+    containers: block.containers,
   );
-  state.replaceBlockRange(i, i, [
+  final replacement = <EditorBlock>[
     if (before.length > 0) block.copyWith(content: before),
     newGrid,
     if (after.length > 0)
@@ -99,11 +146,25 @@ bool addImageAtomToGrid(EditorState state, String blockId, int offset) {
         headingLevel: block.headingLevel,
         ordered: block.ordered,
         depth: block.depth,
-        listStart: block.listStart,
+        // 有序列表项被图片网格劈开时，后半段重置起号为 1（P2-04④）。
+        listStart: block.isListItem && block.ordered ? 1 : block.listStart,
         listLoose: block.listLoose,
         containers: block.containers,
       ),
-  ], selection: selectIsland(islandId));
+  ];
+  state.replaceBlockRange(
+    i,
+    i,
+    replacement,
+    selection: selectIsland(islandId),
+    intent: EditorStructureIntent(
+      'addImageAtomToGrid',
+      startBlockId: block.id,
+      startOffset: foldedOffset,
+      endBlockId: islandId,
+      fragment: replacement,
+    ),
+  );
   return true;
 }
 
@@ -122,6 +183,7 @@ bool removeImageGrid(EditorState state, String islandId) {
       TextBlock(
         id: state.nextBlockId(),
         content: EditableTextContent.fromInlines([img]),
+        containers: block.containers,
       ),
   ];
   state.replaceBlockRange(
@@ -133,6 +195,11 @@ bool removeImageGrid(EditorState state, String islandId) {
         : EditorSelection.collapsed(
             EditorPosition(blockId: replacement.first.id, offset: 1),
           ),
+    intent: EditorStructureIntent(
+      'removeImageGrid',
+      startBlockId: block.id,
+      fragment: replacement,
+    ),
   );
   return true;
 }
@@ -171,6 +238,29 @@ bool removeImageFromGrid(EditorState state, String islandId, int imageIndex) {
 
   final images = [...grid.images]..removeAt(imageIndex);
   if (images.isEmpty) {
+    final parents = block.containers;
+    bool sharesParents(EditorBlock? candidate) =>
+        candidate != null &&
+        candidate.containers.length >= parents.length &&
+        listEquals(candidate.containers.take(parents.length).toList(), parents);
+    final before = i > 0 ? state.blocks[i - 1] : null;
+    final after = i + 1 < state.blocks.length ? state.blocks[i + 1] : null;
+    if (parents.isNotEmpty && !sharesParents(before) && !sharesParents(after)) {
+      final empty = TextBlock(
+        id: state.nextBlockId(),
+        content: EditableTextContent.empty,
+        containers: parents,
+      );
+      state.replaceBlockRange(
+        i,
+        i,
+        [empty],
+        selection: EditorSelection.collapsed(
+          EditorPosition(blockId: empty.id, offset: 0),
+        ),
+      );
+      return true;
+    }
     state.replaceBlockRange(i, i, const []);
     return true;
   }
@@ -203,28 +293,35 @@ bool moveImageOutsideGrid(EditorState state, String islandId, int imageIndex) {
   final imgBlock = TextBlock(
     id: state.nextBlockId(),
     content: EditableTextContent.fromInlines([img]),
+    containers: block.containers,
   );
 
+  final replacement = <EditorBlock>[
+    if (rest.isNotEmpty)
+      block.copyWith(
+        node: ImageGridNode(
+          id: grid.id,
+          images: rest,
+          columns: grid.columns,
+          mode: grid.mode,
+        ),
+      ),
+    imgBlock,
+  ];
   state.replaceBlockRange(
     i,
     i,
-    [
-      if (rest.isNotEmpty)
-        IslandBlock(
-          id: block.id,
-          node: ImageGridNode(
-            id: grid.id,
-            images: rest,
-            columns: grid.columns,
-            mode: grid.mode,
-          ),
-        ),
-      imgBlock,
-    ],
+    replacement,
     // 移出的图保持被选中(原子整选)—— 官方 setSelection(NodeSelection)
     selection: EditorSelection(
       base: EditorPosition(blockId: imgBlock.id, offset: 0),
       extent: EditorPosition(blockId: imgBlock.id, offset: 1),
+    ),
+    intent: EditorStructureIntent(
+      'moveImageOutsideGrid',
+      startBlockId: block.id,
+      startOffset: imageIndex,
+      fragment: replacement,
     ),
   );
   return true;

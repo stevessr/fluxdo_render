@@ -64,6 +64,7 @@ void main() {
       handleEditorKeyEvent(state, e, onEdited: () {});
 
   setUp(() {
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
     debugResetModifierState();
     state = EditorState.fromTexts(['哎，你还真被说……']);
     final id = state.blocks.first.id;
@@ -73,7 +74,10 @@ void main() {
     );
   });
 
-  tearDown(() => state.dispose());
+  tearDown(() {
+    debugDefaultTargetPlatformOverride = null;
+    state.dispose();
+  });
 
   test('本地没收到 Shift 按下 → 左键是折叠移动,不扩选', () {
     // 模拟"全局状态卡在按下、但本处理器没见过 Shift 按下"

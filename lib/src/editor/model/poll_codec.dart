@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 import '../../node/node.dart';
 import '../../parser/paragraph_parser.dart';
@@ -76,8 +77,18 @@ String _pollHtml(List<Map<String, dynamic>> ts) {
     'strong': 'strong',
     'em': 'em',
     's': 's',
+    'u': 'u',
+    'sub': 'sub',
+    'sup': 'sup',
+    'small': 'small',
+    'big': 'big',
+    'mark': 'mark',
+    'kbd': 'kbd',
+    'span': 'span',
+    'spoiler': 'span',
     'link': 'a',
     'mention': 'a',
+    'hashtag': 'a',
   };
   const escape = HtmlEscape();
   final out = StringBuffer();
@@ -90,7 +101,16 @@ String _pollHtml(List<Map<String, dynamic>> ts) {
     if (children is List && children.isNotEmpty && type != 'inline' && type != 'image') {
       throw const FormatException('poll_children');
     }
-    if ({'inline', 'text', 'softbreak', 'hardbreak', 'code_inline'}.contains(type) && token['nesting'] != 0) {
+    if ({
+          'inline',
+          'text',
+          'softbreak',
+          'hardbreak',
+          'code_inline',
+          'math_inline',
+          'html_inline',
+        }.contains(type) &&
+        token['nesting'] != 0) {
       throw const FormatException('poll_nesting');
     }
     if (type == 'inline') {
@@ -98,9 +118,29 @@ String _pollHtml(List<Map<String, dynamic>> ts) {
     } else if (type == 'text') {
       out.write(escape.convert(_str(token, 'content')));
     } else if (type == 'softbreak' || type == 'hardbreak') {
-      out.write(type == 'softbreak' ? '\n' : '<br>');
+      // Discourse 开启 breaks:true，softbreak/hardbreak 均渲染为 <br>\n，
+      // 保留换行避免被 HTML 空白折叠压成空格。
+      out.write('<br>\n');
     } else if (type == 'code_inline') {
       out.write('<code>${escape.convert(_str(token, 'content'))}</code>');
+    } else if (type == 'math_inline') {
+      final meta = token['meta'];
+      final mathType = meta is Map ? meta['mathType'] : null;
+      if (mathType != null && mathType != 'tex' && mathType != 'asciimath') {
+        throw const FormatException('poll_math');
+      }
+      final cls = mathType == 'asciimath' ? 'asciimath' : 'math';
+      const elemEscape = HtmlEscape(HtmlEscapeMode.element);
+      out.write(
+        '<span class="$cls">${elemEscape.convert(_str(token, 'content'))}</span>',
+      );
+    } else if (type == 'html_inline') {
+      final raw = _str(token, 'content').trim().toLowerCase();
+      if (raw == '<br>' || raw == '<br/>' || raw == '<br />') {
+        out.write('<br>');
+      } else {
+        throw FormatException('poll_$type');
+      }
     } else {
       final base = type.replaceFirst(RegExp(r'_(open|close)$'), '');
       final tag =
@@ -139,6 +179,7 @@ String _pollHtml(List<Map<String, dynamic>> ts) {
                     'target',
                     'width',
                     'height',
+                    'loading',
                   }.contains(entry.key))) {
             throw const FormatException('poll_attributes');
           }
@@ -221,22 +262,29 @@ String serializePollNode(PollNode node) {
   if (status != null && status != 'open') sb.write(fmt('status', status));
   sb.write(']');
 
-  // 标题行:.poll-title 内是富文本 HTML(粗体/emoji/链接),走
-  // parse + 岛 inline 序列化还原 markdown(纯 text 取文本会丢格式;
-  // typographer 弯引号等原样保留 —— cook 幂等,再 cook 不二次转换)。
+  // 标题行:.poll-title 内只能是单行 markdown（对齐 Discourse poll/rich-editor-extension.js）：
+  // 硬/软换行必须保留 <br>（输出裸 \n 会导致整个 [poll] 解析断裂），且不做行首块语法转义。
   final titleEl = root.querySelector('.poll-title');
   if (titleEl != null) {
-    final title = _pollInnerMarkdown(titleEl.innerHtml);
+    final title = _pollInnerMarkdown(titleEl);
     if (title.isNotEmpty) sb.write('\n# $title');
   }
 
   // 选项行:number 型的 li 是 min/max/step 派生物,不写回。
   if (!isNumber) {
     for (final li in root.querySelectorAll('li[data-poll-option-id]')) {
-      final opt = _pollInnerMarkdown(li.innerHtml);
-      if (opt.isNotEmpty) {
-        // 选项内换行(cooked <br>)写回缩进续行,与 cook 输出等价
-        sb.write('\n* ${opt.replaceAll('\n', '\n  ')}');
+      final rawOpt = _pollInnerMarkdown(li);
+      if (rawOpt.isNotEmpty) {
+        // 区分 softbreak/hardbreak（cooked `<br>\n` → 写回缩进续行 `\n  `）与
+        // 手写 `<br>`（不含换行 → 保持 `<br>`），双路径均与 Discourse option hash 一致。
+        final hasIndentedBreak = _kPollBreakNewlineRe.hasMatch(li.innerHtml);
+        final opt = hasIndentedBreak
+            ? rawOpt.replaceAllMapped(_kUnescapedBrRe, (m) {
+                final slashes = m[1]!;
+                return slashes.length.isEven ? '$slashes\n  ' : m[0]!;
+              })
+            : rawOpt;
+        sb.write('\n* $opt');
       }
     }
   }
@@ -245,19 +293,50 @@ String serializePollNode(PollNode node) {
   return sb.toString();
 }
 
-/// poll 标题/选项的 inner HTML → 行内 markdown。
+final RegExp _kPollBreakNewlineRe = RegExp(r'<br\s*/?>\r?\n', caseSensitive: false);
+final RegExp _kUnescapedBrRe = RegExp(r'(\\*)<br>');
+
+/// poll 标题/选项元素 → 行内 markdown。
 ///
-/// 包一层 `<p>` 走 [ParagraphParser.parse] 复用完整 inline 解析链
-/// (emoji/链接/mention/粗斜体…),再用岛 inline 序列化器写回。多段
-/// (含 <br> 的选项)由 LineBreakRun 序列化为 `  \n`,调用方再转续行缩进。
-String _pollInnerMarkdown(String innerHtml) {
+/// 统一走 `serializeIslandInlines(..., escapeText: true, preserveLineBreaksAsBr: true)`：
+/// 保留 `<br>`、转义普通行内元字符（确保 `\*A\*` 与多反引号代码通过 guarded cook）、
+/// 禁止行首块语法转义，并无损还原 `span.asciimath`（`%...%`）。
+String _pollInnerMarkdown(dom.Element container) {
+  final hasAsciiMath = container.querySelector('span.asciimath') != null;
+  if (!hasAsciiMath) {
+    return _parsePollHtmlFragment(container.innerHtml);
+  }
+  final clone = container.clone(true);
+  final placeholders = <String, String>{};
+  var serial = 0;
+  for (final el in clone.querySelectorAll('span.asciimath')) {
+    final expr = el.text.trim();
+    if (expr.isEmpty) continue;
+    final token = 'FLUXDOASCIIMATH${serial++}END';
+    placeholders[token] = '%$expr%';
+    el.replaceWith(dom.Text(token));
+  }
+  var out = _parsePollHtmlFragment(clone.innerHtml);
+  for (final entry in placeholders.entries) {
+    out = out.replaceAll(entry.key, entry.value);
+  }
+  return out;
+}
+
+String _parsePollHtmlFragment(String innerHtml) {
   final nodes = ParagraphParser().parse('<p>$innerHtml</p>');
   final buf = StringBuffer();
   for (final n in nodes) {
     if (n is ParagraphNode) {
-      buf.write(serializeIslandInlines(n.inlines));
+      if (buf.isNotEmpty) buf.write('<br>');
+      buf.write(
+        serializeIslandInlines(
+          n.inlines,
+          escapeText: true,
+          preserveLineBreaksAsBr: true,
+        ),
+      );
     }
   }
-  // LineBreakRun 的两空格硬换行对 poll 选项无意义,规整成裸换行
-  return buf.toString().replaceAll('  \n', '\n').trim();
+  return buf.toString().trim();
 }

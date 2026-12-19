@@ -60,16 +60,8 @@ void main() {
         ],
       ),
     );
-    // 至少有一个 Padding 的 left == em*1.25(dd 缩进,对齐 Discourse
-    // `dd { margin-left: 1.25em }`)。em = bodyMedium fontSize。
-    final ctx = tester.element(findRenderedText('D'));
-    final em = Theme.of(ctx).textTheme.bodyMedium?.fontSize ?? 14;
-    final expected = em * 1.25;
-    final paddings = tester.widgetList<Padding>(find.byType(Padding));
-    final hasIndent = paddings.any((p) {
-      final pad = p.padding;
-      return pad is EdgeInsets && pad.left == expected;
-    });
-    expect(hasIndent, isTrue, reason: 'dd 应有 left:1.25em 缩进对齐 Discourse');
+    final term = tester.getTopLeft(findRenderedText('T'));
+    final definition = tester.getTopLeft(findRenderedText('D'));
+    expect(definition.dx - term.dx, closeTo(15 * 1.25, 0.01));
   });
 }

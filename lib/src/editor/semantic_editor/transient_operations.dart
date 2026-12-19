@@ -112,6 +112,8 @@ EditorDocumentHistorySnapshot _remapTransientHistory(
     for (final b in previous._blocks) previous._paths[b.id]: b,
   };
   final frames = <String, ContainerFrame>{};
+  final entries =
+      <(EditorBlock generated, String? path, EditorBlock? old, String id)>[];
   for (final generated in projected._blocks) {
     final path = projected._paths[generated.id];
     String? oldPath = path;
@@ -132,18 +134,11 @@ EditorDocumentHistorySnapshot _remapTransientHistory(
     }
     final old = path != null && oldPath == null ? null : oldByPath[oldPath];
     final id = old?.id ?? 'semantic_fragment_${_fragmentId++}';
-    List<ContainerFrame>? mappedFrames;
-    if (generated is TextBlock) {
-      mappedFrames = [
-        for (var i = 0; i < generated.containers.length; i++)
-          frames.putIfAbsent(
-            generated.containers[i].groupId,
-            () => old is TextBlock
-                ? old.containers[i]
-                : _fragmentFrameId(generated.containers[i], nextFrameGroupId()),
-          ),
-      ];
-    }
+    _seedReusableFrames(frames, generated, old);
+    entries.add((generated, path, old, id));
+  }
+  for (final (generated, path, old, id) in entries) {
+    final mappedFrames = _mapGeneratedFrames(frames, generated, old);
     result._blocks.add(old ?? _fragmentBlockId(generated, id, mappedFrames));
     if (path != null) {
       result._paths[id] = path;

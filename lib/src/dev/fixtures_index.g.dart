@@ -1292,9 +1292,8 @@ background-color 底色、字色+底色组合 → ColoredRun。守护"红字不�
     relativePath: r'''paragraph/inline_styles.html''',
     html: r'''<p>行内样式合集:<u>下划线</u>、<s>删除线</s>、<del>已删</del>、<ins>新增</ins>、<small>小字</small>、<big>大字</big>、<mark>高亮</mark>、<kbd>Ctrl</kbd>+<kbd>V</kbd>、化学式 H<sub>2</sub>O 与公式 E=mc<sup>2</sup>。</p>
 ''',
-    notes: r'''行内样式标签合集(对齐 fwfh 默认):u/s/del/ins(下划/删除)、small/big
-(字号 0.833x / 1.2x)、mark(#ff0 高亮)、kbd(等宽)、sup/sub(上下标)。
-覆盖 StyledRun 各 kind,守护 fwfh 对齐。''',
+    notes: r'''行内样式标签合集：u/s/del/ins（下划线或删除线）、small/big
+（字号 0.833x / 1.2x）、mark（高亮）、kbd（按键）、sup/sub（上下标）。''',
     source: r'''https://example.com/t/sample/1/inlinestyles''',
     edgeCase: false,
   ),
@@ -1695,6 +1694,23 @@ _buildInlineSvg:viewBox/width/height 任一存在即视为内容 svg)。''',
     edgeCase: false,
   ),
   FixtureEntry(
+    relativePath: r'''table/header_only_long_1col.html''',
+    html: r'''<div class="md-table fullscreen-table-wrapper" dir="auto">
+<table>
+<thead>
+<tr>
+<th>这是一段被作者写成单列纯表头 Markdown 表格的较长正文内容，用于验证在没有 tbody 数据行时，表格能够按容器可用宽度自然铺满换行，不出现 200dp 窄条、外框或灰底盒子。</th>
+</tr>
+</thead>
+</table>
+</div>
+''',
+    notes: r'''单列仅含 thead、无 tbody 的长文本 Markdown 表格(| 长文 |\n|----|)。
+对齐网页端极简横线表风格:按视口可用宽度自然铺满换行,表头加粗,无灰底外框与多余分隔线。''',
+    source: r'''https://example.com/t/sample/1/tb6''',
+    edgeCase: true,
+  ),
+  FixtureEntry(
     relativePath: r'''table/md_table_wrapper.html''',
     html: r'''<div class="md-table">
 <table>
@@ -1756,7 +1772,7 @@ hasHeader=false。''',
 </table>
 ''',
     notes: r'''最简 2 列 2 行表格,thead + tbody。
-渲染:灰底表头加粗 + 边框 + 圆角。''',
+渲染:极简横线风格(表头保持正文色加粗 + 统一 1px 分隔线 + 首列对齐正文)。''',
     source: r'''https://example.com/t/sample/1/tb1''',
     edgeCase: false,
   ),

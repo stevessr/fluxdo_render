@@ -1,5 +1,5 @@
-/// 验证 callout「装饰下放」位置感知:首片有标题头 + 上外边距/上圆角,
-/// 中/尾片无标题、连续装饰(左条+主色背景每片都画),仅尾片下外边距/下圆角。
+/// 验证 callout「装饰下放」位置感知:首片有标题头和上圆角,
+/// 中/尾片无标题、连续装饰(左条+主色背景每片都画),仅尾片有下圆角。
 library;
 
 import 'package:material_ui/material_ui.dart';
@@ -39,11 +39,6 @@ void main() {
     return tester.widget<Container>(find.byType(Container).first);
   }
 
-  ({double top, double bottom}) margin(WidgetTester tester, Container c) {
-    final m = tester.widget<Padding>(find.byWidgetPredicate((w) => w is Padding && w.child is ClipRSuperellipse && (w.child as ClipRSuperellipse).child == c)).padding as EdgeInsets;
-    return (top: m.top, bottom: m.bottom);
-  }
-
   ({double tr, double br}) corners(WidgetTester tester, Container c) {
     final r =
         tester
@@ -60,39 +55,39 @@ void main() {
     return (tr: r.topRight.x, br: r.bottomRight.x);
   }
 
-  testWidgets('whole:上下外边距 + 上下圆角 + 标题头', (tester) async {
+  testWidgets('whole:上下圆角和标题头', (tester) async {
     final c = await calloutContainer(
       tester,
       BlockquoteChunkPos.whole,
       title: '提示',
     );
-    expect(margin(tester, c), (top: 8.0, bottom: 8.0));
+    expect(c.margin, isNull);
     expect(corners(tester, c), (tr: 4.0, br: 4.0));
     expect(findRenderedText('提示'), findsOneWidget); // 标题头
   });
 
-  testWidgets('first:上外边距 + 上圆角 + 标题头(无下圆角)', (tester) async {
+  testWidgets('first:上圆角和标题头(无下圆角)', (tester) async {
     final c = await calloutContainer(
       tester,
       BlockquoteChunkPos.first,
       title: '提示',
     );
-    expect(margin(tester, c), (top: 8.0, bottom: 0.0));
+    expect(c.margin, isNull);
     expect(corners(tester, c), (tr: 4.0, br: 0.0));
     expect(findRenderedText('提示'), findsOneWidget);
   });
 
   testWidgets('mid:无外边距/圆角/标题(只正文 + 连续装饰)', (tester) async {
     final c = await calloutContainer(tester, BlockquoteChunkPos.mid);
-    expect(margin(tester, c), (top: 0.0, bottom: 0.0));
+    expect(c.margin, isNull);
     expect(corners(tester, c), (tr: 0.0, br: 0.0));
     // 中片不渲染标题头(info 默认标题 "Info" / "信息" 都不应出现)
     expect(findRenderedText('正文'), findsOneWidget);
   });
 
-  testWidgets('last:下外边距 + 下圆角 + 无标题', (tester) async {
+  testWidgets('last:下圆角和连续正文', (tester) async {
     final c = await calloutContainer(tester, BlockquoteChunkPos.last);
-    expect(margin(tester, c), (top: 0.0, bottom: 8.0));
+    expect(c.margin, isNull);
     expect(corners(tester, c), (tr: 0.0, br: 4.0));
   });
 
@@ -100,8 +95,9 @@ void main() {
     for (final pos in BlockquoteChunkPos.values) {
       final c = await calloutContainer(tester, pos, title: 'T');
       final d = c.decoration! as BoxDecoration;
-      expect((d.border! as Border).left.width, 4);
-      expect(d.color, isNotNull);
+      final bar = (d.border! as Border).left;
+      expect(bar.width, 3);
+      expect(d.color, bar.color.withValues(alpha: 0.1));
     }
   });
 }

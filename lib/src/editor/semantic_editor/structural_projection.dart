@@ -75,7 +75,9 @@ SemanticNode _synchronizeStructure(
         final expected = SemanticEditorProjection._inline(
           node.copy(content: _sliceSemanticInline(node, splitOffset, end)),
         );
-        if (part.content != expected) reject('分裂文本或 marks 与原来源不一致');
+        if (expected == null || !_sameEditableContent(part.content, expected)) {
+          reject('分裂文本或 marks 与原来源不一致');
+        }
         splitOffset = end;
       }
       if (splitOffset != before.content.length) reject('分裂未覆盖完整原来源');
@@ -102,7 +104,8 @@ SemanticNode _synchronizeStructure(
     var joined = before.content;
     final merged = <SemanticNode>[node];
     var oldIndex = p._blocks.indexOf(before) + 1;
-    while (joined != next.content && oldIndex < p._blocks.length) {
+    while (!_sameEditableContent(joined, next.content) &&
+        oldIndex < p._blocks.length) {
       final candidate = p._blocks[oldIndex++];
       if (current.any((b) => b.id == candidate.id) ||
           candidate is! TextBlock ||
@@ -125,7 +128,9 @@ SemanticNode _synchronizeStructure(
       consumed.add(candidate.id);
     }
     if (merged.length > 1) {
-      if (joined != next.content) reject('合并必须是完整相邻文本的精确拼接');
+      if (!_sameEditableContent(joined, next.content)) {
+        reject('合并必须是完整相邻文本的精确拼接');
+      }
       replacements[path] = [
         node.copy(content: [for (final n in merged) ...n.content]),
       ];
@@ -215,11 +220,29 @@ SemanticNode _synchronizeStructure(
       : p.source.copy(content: rootChildren);
 }
 
-/// 精确切片保留原始 text attrs、marks；未切开的节点保留对象身份。
+/// 精确切片保留原始 text attrs、marks 与嵌套 html_inline / check 结构；
+/// 未切开的节点保留对象身份。
 List<SemanticNode> _sliceSemanticInline(SemanticNode node, int start, int end) {
   final result = <SemanticNode>[];
   var offset = 0;
   for (final child in node.content) {
+    if (child.type == 'html_inline') {
+      final length = _semanticInlineLength(child);
+      final left = start > offset ? start - offset : 0;
+      final right = end < offset + length ? end - offset : length;
+      if (left < right) {
+        if (left == 0 && right == length) {
+          result.add(child);
+        } else {
+          final sliced = _sliceSemanticInline(child, left, right);
+          if (sliced.isNotEmpty) {
+            result.add(child.copy(content: sliced));
+          }
+        }
+      }
+      offset += length;
+      continue;
+    }
     final atom = _semanticInlineAtom(child);
     if (atom == null && !_semanticInlineBreak(child) && child.text == null) {
       throw const SemanticEditorUnsupported('无法切分未知行内节点');

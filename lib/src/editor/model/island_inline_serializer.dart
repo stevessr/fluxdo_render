@@ -2,6 +2,93 @@
 import 'dart:ui' show Color;
 import '../../node/node.dart';
 
+final RegExp _imageAltLineBreakRe = RegExp(r'[\r\n]+');
+final RegExp _imageAltEscapeRe = RegExp(r'(\\*)(?:([[\]`|]))|(\\+)$');
+final RegExp _inlineCodeBacktickRunRe = RegExp(r'`+');
+final RegExp _unicodeWordCharRe = RegExp(r'[\p{L}\p{N}_]', unicode: true);
+final RegExp _htmlOrAutolinkStartRe = RegExp(r'^[A-Za-z/!?]');
+
+/// 规范化并转义图片 alt 文本（与 `token_serializer._escapeImageAlt` 保持精确双射）：
+/// 折叠 `[\r\n]` 为单空格，并仅转义受管字符 `[` `]` `` ` `` `|` 及其前导/末尾反斜杠
+///（绝不破坏原帖 `![\_test\_]` 与 `_`/`*`/`~` 往返）。
+String escapeImageAlt(String alt) => alt
+    .replaceAll(_imageAltLineBreakRe, ' ')
+    .replaceAllMapped(_imageAltEscapeRe, (m) {
+      final tail = m[3];
+      if (tail != null) return '\\' * (tail.length * 2);
+      final bs = m[1]!;
+      final ch = m[2]!;
+      return '${'\\' * (bs.length * 2 + 1)}$ch';
+    });
+
+/// 行内代码动态反引号包裹（CommonMark 6.1）：
+/// 取最短未在正文连续出现的反引号串作定界符，首尾触及反引号或首尾均为空格且
+/// 非全空格时两侧补单个空格。
+String _serializeInlineCode(String text) {
+  final usedLengths = <int>{};
+  for (final match in _inlineCodeBacktickRunRe.allMatches(text)) {
+    usedLengths.add(match.end - match.start);
+  }
+  var fenceLength = 1;
+  while (usedLengths.contains(fenceLength)) {
+    fenceLength++;
+  }
+  final fence = '`' * fenceLength;
+  final needsPadding =
+      text.isNotEmpty &&
+      (text.startsWith('`') ||
+          text.endsWith('`') ||
+          (text.startsWith(' ') &&
+              text.endsWith(' ') &&
+              text.trim().isNotEmpty));
+  return needsPadding ? '$fence $text $fence' : '$fence$text$fence';
+}
+
+/// 岛内普通文本的行内元字符转义（用于表格单元格等需保真字面量的场景）。
+///
+/// 刻意不在此处转义 `|`，交由 `tableGridToMarkdown` / `_serializeTable`
+/// 对偶数前导 `\` 的未转义 `|` 统一单次转义，防止双重转义为 `\\|`。
+String _escapeIslandInlineText(String text) {
+  final buf = StringBuffer();
+  for (var i = 0; i < text.length; i++) {
+    final ch = text[i];
+    switch (ch) {
+      case r'\':
+      case '[':
+      case ']':
+      case '*':
+      case '`':
+        buf.write('\\$ch');
+      case '<':
+        // 仅当 `<` 后紧跟 ASCII 字母、`/`、`!` 或 `?`（HTML 标签/注释/自动链接起点）时转义，
+        // 避免对 `<测试>`、`a < b` 等普通字面量赘加反斜杠破坏投票选项 MD5 哈希。
+        final next = i + 1 < text.length ? text[i + 1] : '';
+        buf.write(
+          next.isNotEmpty && _htmlOrAutolinkStartRe.hasMatch(next)
+              ? '\\<'
+              : '<',
+        );
+      case '_':
+        final prevIsWord =
+            i > 0 && _unicodeWordCharRe.hasMatch(text[i - 1]);
+        final nextIsWord =
+            i + 1 < text.length && _unicodeWordCharRe.hasMatch(text[i + 1]);
+        if (prevIsWord && nextIsWord) {
+          buf.write(ch);
+        } else {
+          buf.write('\\$ch');
+        }
+      case '~':
+        final prevIsTilde = i > 0 && text[i - 1] == '~';
+        final nextIsTilde = i + 1 < text.length && text[i + 1] == '~';
+        buf.write(prevIsTilde || nextIsTilde ? '\\$ch' : ch);
+      default:
+        buf.write(ch);
+    }
+  }
+  return buf.toString();
+}
+
 /// 图片 → `![alt|WxH](src)` / 带缩放 `![alt|WxH, 75%](src)`。upload 图优先
 /// 写 origSrc 短链(raw 规范形态);lightbox 缩略图写原图短链/URL 而非
 /// `_2_690x52` 优化版。
@@ -25,35 +112,49 @@ String serializeImageRun(ImageRun img) {
   if (scale != null && scale > 0 && scale != 100 && size.isNotEmpty) {
     size = '$size, ${scale.round()}%';
   }
-  final markdown = '![${img.alt}$size]($src)';
+  final markdown = '![${escapeImageAlt(img.alt)}$size]($src)';
   final href = img.linkHref;
   return href == null || href.isEmpty ? markdown : '[$markdown]($href)';
 }
 
 /// 岛化段落的 inline 序列化(可能含 LinkRun/ImageRun 等白名单外节点 ——
 /// 岛就是因它们而生)。每个类型写回 raw 规范语法(cook 探针实测)。
-String serializeIslandInlines(List<InlineNode> inlines) {
+///
+/// [escapeText] 为 true 时对普通 [TextRun] 的 Markdown 行内元字符进行转义；
+/// [preserveLineBreaksAsBr] 为 true 时将软/硬换行写为 `<br>`（适用于表格
+/// 单元格与投票项等单行容器）。所有内部递归调用均透传双参数。
+String serializeIslandInlines(
+  List<InlineNode> inlines, {
+  bool escapeText = false,
+  bool preserveLineBreaksAsBr = false,
+}) {
+  String recurse(List<InlineNode> children) => serializeIslandInlines(
+    children,
+    escapeText: escapeText,
+    preserveLineBreaksAsBr: preserveLineBreaksAsBr,
+  );
+
   final buf = StringBuffer();
   for (final n in inlines) {
     switch (n) {
       case TextRun(:final text):
-        buf.write(text);
+        buf.write(escapeText ? _escapeIslandInlineText(text) : text);
       case LineBreakRun(:final soft):
-        buf.write(soft ? '\n' : '  \n');
+        buf.write(preserveLineBreaksAsBr ? '<br>' : (soft ? '\n' : '  \n'));
       case EmRun(:final children):
         buf.write(
           n.editorSyntax == 'i'
-              ? '[i]${serializeIslandInlines(children)}[/i]'
-              : '*${serializeIslandInlines(children)}*',
+              ? '[i]${recurse(children)}[/i]'
+              : '*${recurse(children)}*',
         );
       case StrongRun(:final children):
         buf.write(
           n.editorSyntax == 'b'
-              ? '[b]${serializeIslandInlines(children)}[/b]'
-              : '**${serializeIslandInlines(children)}**',
+              ? '[b]${recurse(children)}[/b]'
+              : '**${recurse(children)}**',
         );
       case InlineCodeRun(:final text):
-        buf.write('`$text`');
+        buf.write(_serializeInlineCode(text));
       case LinkRun(
         :final href,
         :final children,
@@ -76,8 +177,8 @@ String serializeIslandInlines(List<InlineNode> inlines) {
           // `[name.pdf|attachment](upload://…)`;origHref 是预览形态的
           // 短链,baked 形态 href 本身可能就是 /uploads 路径 —— 保持原样
           final name = filename.isNotEmpty
-              ? serializeIslandInlines([TextRun(filename)])
-              : serializeIslandInlines(children);
+              ? recurse([TextRun(filename)])
+              : recurse(children);
           buf.write('[$name|attachment]($target$title)');
         } else if (editorAngleLink) {
           buf.write(
@@ -87,7 +188,7 @@ String serializeIslandInlines(List<InlineNode> inlines) {
           // onebox 系:raw 是裸 URL(行内标题动态取,不能固化)
           buf.write(href);
         } else {
-          buf.write('[${serializeIslandInlines(children)}]($target$title)');
+          buf.write('[${recurse(children)}]($target$title)');
         }
       case ImageRun():
         buf.write(serializeImageRun(n));
@@ -96,23 +197,37 @@ String serializeIslandInlines(List<InlineNode> inlines) {
       case MentionRun(:final username):
         buf.write('@$username');
       case SpoilerRun(:final children):
-        buf.write('[spoiler]${serializeIslandInlines(children)}[/spoiler]');
+        buf.write('[spoiler]${recurse(children)}[/spoiler]');
       case MathInlineRun(:final latex):
         buf.write('\$$latex\$');
       case FootnoteRefRun(:final number, :final markdownLabel):
         // 引用标签与定义一致，显示编号不受用户命名影响。
         buf.write('[^${markdownLabel ?? number}]');
+      case ChecklistRun(:final markdown):
+        buf.write(markdown);
       case LocalDateRun():
         buf.write(serializeLocalDate(n));
       case ColoredRun():
         // [color]/[bgcolor]:服务端装了 discourse-bbcode-color 插件(认这
         // 个语法),客户端预览 bundle 没打包它(cook 原样输出字面文本)。
         // 门禁两侧都用客户端 bundle → attr 原样写回即可两侧一致。
-        buf.write(_serializeColored(n));
+        buf.write(
+          _serializeColored(
+            n,
+            escapeText: escapeText,
+            preserveLineBreaksAsBr: preserveLineBreaksAsBr,
+          ),
+        );
       case SizedRun():
-        buf.write(serializeSized(n));
+        buf.write(
+          serializeSized(
+            n,
+            escapeText: escapeText,
+            preserveLineBreaksAsBr: preserveLineBreaksAsBr,
+          ),
+        );
       case StyledRun(:final kind, :final children):
-        final inner = serializeIslandInlines(children);
+        final inner = recurse(children);
         buf.write(switch (kind) {
           InlineStyleKind.underline =>
             n.editorSyntax == 'u' ? '<u>$inner</u>' : '[u]$inner[/u]',
@@ -123,7 +238,8 @@ String serializeIslandInlines(List<InlineNode> inlines) {
           InlineStyleKind.small => '<small>$inner</small>',
           InlineStyleKind.big => '<big>$inner</big>',
           InlineStyleKind.mark => '<mark>$inner</mark>',
-          InlineStyleKind.monospace => '<kbd>$inner</kbd>',
+          InlineStyleKind.kbd => '<kbd>$inner</kbd>',
+          InlineStyleKind.monospace => '<samp>$inner</samp>',
         });
       case ClickCountRun():
         break; // 服务端注入的展示节点,raw 里不存在
@@ -171,13 +287,21 @@ String serializeLocalDate(LocalDateRun n) {
 ///
 /// 所以优先写 colorRaw/backgroundRaw(cooked 里的 CSS 原文 = 用户在
 /// [color=X] 里写的 X);程序化构造(raw 为 null)才按 Color 值写 hex。
-String _serializeColored(ColoredRun n) {
+String _serializeColored(
+  ColoredRun n, {
+  bool escapeText = false,
+  bool preserveLineBreaksAsBr = false,
+}) {
   String hex(Color c) {
     final v = c.toARGB32() & 0xFFFFFF;
     return '#${v.toRadixString(16).padLeft(6, '0')}';
   }
 
-  var out = serializeIslandInlines(n.children);
+  var out = serializeIslandInlines(
+    n.children,
+    escapeText: escapeText,
+    preserveLineBreaksAsBr: preserveLineBreaksAsBr,
+  );
   // 前景包在里层、背景在外层(与解析侧的嵌套顺序一致)
   if (n.color != null || n.colorRaw != null) {
     final v = n.colorRaw ?? hex(n.color!);
@@ -195,9 +319,18 @@ String _serializeColored(ColoredRun n) {
 /// 与 [_serializeColored] 同一条理由:N 的原文(pctRaw)原样写回才能过
 /// 往返门禁;程序化构造(pctRaw=null)才按 scale 计算(整数化防浮点
 /// 脏值,见下)。
-String serializeSized(SizedRun n) {
+String serializeSized(
+  SizedRun n, {
+  bool escapeText = false,
+  bool preserveLineBreaksAsBr = false,
+}) {
+  final inner = serializeIslandInlines(
+    n.children,
+    escapeText: escapeText,
+    preserveLineBreaksAsBr: preserveLineBreaksAsBr,
+  );
   if (n.pctRaw != null) {
-    return '[size=${n.pctRaw}]${serializeIslandInlines(n.children)}[/size]';
+    return '[size=${n.pctRaw}]$inner[/size]';
   }
   // scale 由 `font-size:N%` / 100 而来,乘回 100 会带浮点脏值
   // (`0.07 * 100 == 7.000000000000001`)—— 与最近整数差在浮点误差
@@ -205,5 +338,5 @@ String serializeSized(SizedRun n) {
   final pct = n.scale * 100;
   final rounded = pct.round();
   final v = (pct - rounded).abs() < 1e-6 ? rounded.toString() : '$pct';
-  return '[size=$v]${serializeIslandInlines(n.children)}[/size]';
+  return '[size=$v]$inner[/size]';
 }

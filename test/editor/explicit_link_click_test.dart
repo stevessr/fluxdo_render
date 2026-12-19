@@ -54,9 +54,14 @@ void main() {
             reason: '显式链接恢复真实点击展开，自动链接不凭空生成包装',
           );
           expect(
-            (state.blocks.first as TextBlock).content.text,
+            state.displayBlockFor(state.blocks.first as TextBlock).content.text,
             rendered(),
-            reason: '源码必须真实可编辑，而非只画出定界符',
+            reason: '活跃块源缓冲必须真实可编辑，而非只画出定界符',
+          );
+          expect(
+            (state.blocks.first as TextBlock).content.text,
+            '前 $label 后',
+            reason: '纯点击浏览不得改写 L1 权威块正文',
           );
           if (expanded) {
             final position = '前 [$label]('.length + url.length;

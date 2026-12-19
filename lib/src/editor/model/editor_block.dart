@@ -42,6 +42,9 @@ sealed class ContainerFrame {
 
   /// 容器实例身份(同一容器实例的所有子块共享)。
   final String groupId;
+
+  /// 复制当前容器帧并替换为新的 [groupId]（保留全部其他属性）。
+  ContainerFrame withGroupId(String groupId);
 }
 
 /// groupId 进程内发号器(编辑会话内唯一即可;跨会话经 markdown 往返
@@ -55,6 +58,10 @@ class QuoteFrame extends ContainerFrame {
   const QuoteFrame({this.aiGenerated = false, required super.groupId});
 
   final bool aiGenerated;
+
+  @override
+  QuoteFrame withGroupId(String groupId) =>
+      QuoteFrame(aiGenerated: aiGenerated, groupId: groupId);
 
   @override
   bool operator ==(Object other) =>
@@ -94,6 +101,17 @@ class QuoteCardFrame extends ContainerFrame {
   final bool aiGenerated;
 
   @override
+  QuoteCardFrame withGroupId(String groupId) => QuoteCardFrame(
+        groupId: groupId,
+        aiGenerated: aiGenerated,
+        username: username,
+        displayName: displayName,
+        postNumber: postNumber,
+        topicId: topicId,
+        full: full,
+      );
+
+  @override
   bool operator ==(Object other) =>
       other is QuoteCardFrame &&
       aiGenerated == other.aiGenerated &&
@@ -112,10 +130,47 @@ class QuoteCardFrame extends ContainerFrame {
   String toString() => 'QuoteCard#$groupId(@$username)';
 }
 
+/// 主题目录标记只包裹说明正文，不把起止标签暴露给编辑器。
+@immutable
+class TocFrame extends ContainerFrame {
+  const TocFrame({required super.groupId});
+
+  @override
+  TocFrame withGroupId(String groupId) => TocFrame(groupId: groupId);
+
+  @override
+  bool operator ==(Object other) => other is TocFrame && groupId == other.groupId;
+
+  @override
+  int get hashCode => Object.hash(TocFrame, groupId);
+}
+
+/// 摘录只指定帖子摘要的来源，内部正文保持可编辑。
+@immutable
+class ExcerptFrame extends ContainerFrame {
+  const ExcerptFrame({required super.groupId});
+
+  @override
+  ExcerptFrame withGroupId(String groupId) => ExcerptFrame(groupId: groupId);
+
+  @override
+  bool operator ==(Object other) =>
+      other is ExcerptFrame && groupId == other.groupId;
+
+  @override
+  int get hashCode => Object.hash(ExcerptFrame, groupId);
+
+  @override
+  String toString() => 'Excerpt#$groupId';
+}
+
 /// 块级剧透 `[spoiler]…[/spoiler]`(SpoilerBlockNode)。
 @immutable
 class SpoilerFrame extends ContainerFrame {
   const SpoilerFrame({required super.groupId});
+
+  @override
+  SpoilerFrame withGroupId(String groupId) => SpoilerFrame(groupId: groupId);
 
   @override
   bool operator ==(Object other) =>
@@ -142,6 +197,14 @@ class DetailsFrame extends ContainerFrame {
   final bool open;
 
   final bool aiGenerated;
+
+  @override
+  DetailsFrame withGroupId(String groupId) => DetailsFrame(
+        groupId: groupId,
+        aiGenerated: aiGenerated,
+        summary: summary,
+        open: open,
+      );
 
   @override
   bool operator ==(Object other) =>
@@ -176,6 +239,15 @@ class CalloutFrame extends ContainerFrame {
   final bool? foldable;
 
   @override
+  CalloutFrame withGroupId(String groupId) => CalloutFrame(
+        groupId: groupId,
+        kind: kind,
+        typeRaw: typeRaw,
+        title: title,
+        foldable: foldable,
+      );
+
+  @override
   bool operator ==(Object other) =>
       other is CalloutFrame &&
       groupId == other.groupId &&
@@ -197,6 +269,9 @@ sealed class EditorBlock {
   const EditorBlock({required this.id});
 
   final String id;
+
+  /// 容器栈(外→内):本块被哪些可进入容器包裹，空列表表示顶层块。
+  List<ContainerFrame> get containers;
 
   /// 选区端点上限:文本块 = 内容长度;孤岛 = 1(整体一个单位)。
   int get selectionLength;
@@ -248,6 +323,7 @@ class TextBlock extends EditorBlock {
   /// 容器栈(外→内):本块被哪些可进入容器包裹(M5-B)。
   /// 空 = 顶层。相邻块的公共前缀 = 同一容器实例(渲染分组画壳,
   /// 导出分组重建树)。构造参数 quoteDepth 是 N 层 QuoteFrame 的便捷写法。
+  @override
   final List<ContainerFrame> containers;
 
   /// 引用深度(兼容读取口径):容器栈里 Quote/Callout 系的层数。
@@ -258,6 +334,21 @@ class TextBlock extends EditorBlock {
   bool get isParagraph => kind == TextBlockKind.paragraph;
   bool get isHeading => kind == TextBlockKind.heading;
   bool get isListItem => kind == TextBlockKind.listItem;
+
+  /// 清单项的可输入起点，行内复选框不占用列表前缀。
+  int get taskPrefixLength {
+    if (!isListItem || content.atoms[0] is! ChecklistRun) return 0;
+    final text = content.text;
+    return text.startsWith(' ', 1) || text.startsWith('\t', 1) ? 2 : 1;
+  }
+
+  /// 无序清单项开头的首个空格随复选框一起编辑，后续空格属于正文。
+  bool get hasTaskSeparator =>
+      !ordered && taskPrefixLength == 2 && content.text[1] == ' ';
+
+  /// 无空格的旧任务保留原文，第一次在框后输入正文时再补齐。
+  bool needsTaskSeparatorBefore(String text) =>
+      !ordered && taskPrefixLength == 1 && text.isNotEmpty && !text.startsWith(' ');
 
   @override
   int get selectionLength => content.length;
@@ -347,12 +438,32 @@ class TextBlock extends EditorBlock {
 /// 只读孤岛块:任意阅读端 BlockNode 原引用直存(identity 保真,导出原样吐回)。
 @immutable
 class IslandBlock extends EditorBlock {
-  const IslandBlock({required super.id, required this.node});
+  const IslandBlock({
+    required super.id,
+    required this.node,
+    this.containers = const [],
+  });
 
   final BlockNode node;
 
   @override
+  final List<ContainerFrame> containers;
+
+  @override
   int get selectionLength => 1;
+
+  IslandBlock copyWith({
+    String? id,
+    BlockNode? node,
+    List<ContainerFrame>? containers,
+  }) =>
+      IslandBlock(
+        id: id ?? this.id,
+        node: node ?? this.node,
+        containers: containers != null
+            ? List.unmodifiable(containers)
+            : this.containers,
+      );
 
   @override
   bool operator ==(Object other) =>
@@ -360,11 +471,14 @@ class IslandBlock extends EditorBlock {
       other is IslandBlock &&
           runtimeType == other.runtimeType &&
           id == other.id &&
-          node == other.node;
+          node == other.node &&
+          listEquals(containers, other.containers);
 
   @override
-  int get hashCode => Object.hash(id, node);
+  int get hashCode => Object.hash(id, node, Object.hashAll(containers));
 
   @override
-  String toString() => 'IslandBlock($id, ${node.runtimeType})';
+  String toString() => 'IslandBlock($id'
+      '${containers.isEmpty ? "" : " [${containers.join(">")}]"}, '
+      '${node.runtimeType})';
 }

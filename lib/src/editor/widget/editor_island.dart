@@ -5,7 +5,7 @@
 ///    (codeblock/表格里的 SelectableTextBox)就近注册到这个哑控制器,
 ///    不进编辑器的 registry(否则命中/选区会漏进岛内部);
 /// 2. **AbsorbPointer**:冻结岛内交互(链接点击/poll 投票/spoiler 揭示),
-///    点击事件交给外层 GestureDetector 做「整选岛」;
+///    日历保留内部控件，其余点击由外层 GestureDetector 整块选中;
 /// 3. **选中态**:primary 描边 + 低透明度罩(选中时)。
 ///
 /// 图片不再走岛(全图原子化,官方 ProseMirror image 是 inline:true):
@@ -134,6 +134,10 @@ class _EditorIslandState extends State<EditorIsland> {
         SelectionScope(
           controller: _inertController,
           child: AbsorbPointer(
+            absorbing: switch (widget.node) {
+              PluginBlockNode(kind: PluginBlockKind.calendar) => false,
+              _ => true,
+            },
             child: widget.nodeFactory.build(context, widget.node),
           ),
         );

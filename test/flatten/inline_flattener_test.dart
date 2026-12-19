@@ -48,30 +48,59 @@ void main() {
     expect(corrected?.text, 't', reason: '斜体 run 末字形吃尾部校正间距');
   });
 
-  test('strong 注入 bold style', () {
-    final result = flattener.flatten(
-      [const StrongRun(children: [TextRun('bd')])],
-      baseStyle,
-    );
+  test('strong 使用半粗字重', () {
+    final result = flattener.flatten([
+      const StrongRun(children: [TextRun('bd')]),
+    ], baseStyle);
     final strong = result.span.children![0] as TextSpan;
-    expect(strong.style?.fontWeight, FontWeight.bold);
+    expect(strong.style?.fontWeight, FontWeight.w600);
+  });
+
+  test('编辑态无手势的链接及显式文字颜色能穿过嵌套样式传给代码', () {
+    final theme = ThemeData();
+    const code = StyledRun(
+      kind: InlineStyleKind.underline,
+      children: [
+        StrongRun(children: [InlineCodeRun('code')]),
+      ],
+    );
+    for (final (node, color) in [
+      (const LinkRun(href: '/x', children: [code]), theme.colorScheme.primary),
+      (const ColoredRun(color: Colors.teal, children: [code]), Colors.teal),
+      (
+        const ColoredRun(background: Colors.amber, children: [code]),
+        theme.colorScheme.onSurfaceVariant,
+      ),
+    ]) {
+      final result = flattener.flatten(
+        [node],
+        baseStyle,
+        typographyTheme: theme,
+      );
+      final colors = <Color?>[];
+      result.span.visitChildren((span) {
+        if (span is TextSpan && span.text == 'code') {
+          colors.add(span.style?.color);
+        }
+        return true;
+      });
+      expect(result.recognizers, isEmpty);
+      expect(colors, [color]);
+    }
   });
 
   test('em 嵌套 strong 产生双层 span', () {
-    final result = flattener.flatten(
-      [
-        const EmRun(
-          children: [
-            StrongRun(children: [TextRun('x')]),
-          ],
-        ),
-      ],
-      baseStyle,
-    );
+    final result = flattener.flatten([
+      const EmRun(
+        children: [
+          StrongRun(children: [TextRun('x')]),
+        ],
+      ),
+    ], baseStyle);
     final em = result.span.children![0] as TextSpan;
     final nestedStrong = em.children![0] as TextSpan;
     expect(em.style?.fontStyle, FontStyle.italic);
-    expect(nestedStrong.style?.fontWeight, FontWeight.bold);
+    expect(nestedStrong.style?.fontWeight, FontWeight.w600);
   });
 
   test('LineBreak 渲染为 \\n', () {
@@ -244,7 +273,7 @@ void main() {
       final linkSpan = result.span.children![0] as TextSpan;
       expect(linkSpan.children, hasLength(2));
       final strong = linkSpan.children![1] as TextSpan;
-      expect(strong.style?.fontWeight, FontWeight.bold);
+      expect(strong.style?.fontWeight, FontWeight.w600);
     });
 
     testWidgets('recognizer 透传到所有叶子 span(回归: Flutter recognizer 不 bubble)',
@@ -316,34 +345,47 @@ void main() {
       return container.children![1] as TextSpan;
     }
 
-    testWidgets('light 主题:派生 onSurfaceVariant 字色(背景移到 painter,span 不带 background)',
-        (tester) async {
-      late BuildContext ctx;
-      await tester.pumpWidget(MaterialApp(
-        theme: ThemeData(brightness: Brightness.light),
-        home: Builder(builder: (c) {
-          ctx = c;
-          return const SizedBox();
-        }),
-      ));
-      final scheme = Theme.of(ctx).colorScheme;
-      final result = flattener.flatten(
-        [const InlineCodeRun('git status')],
-        baseStyle,
-        context: ctx,
-      );
-      final span = codeLeafOf(result);
-      expect(span.text, 'git status');
-      expect(span.style?.fontFamily, 'FiraCode');
-      expect(span.style?.fontFamilyFallback, ['monospace', 'Menlo', 'Courier']);
-      // 0.85em
-      expect(span.style?.fontSize, closeTo(11.9, 0.01));
-      // 派生字色 onSurfaceVariant;背景由 InlineCodeBackgroundPainter 自绘 →
-      // span.style 不再带 background(否则只能直角、跨行裂块)。
-      expect(span.style?.color, scheme.onSurfaceVariant);
-      expect(span.style?.background, isNull,
-          reason: '背景移到 painter,span 不带 background');
-    });
+    testWidgets(
+      'light 主题:派生 onSurfaceVariant 字色(背景移到 painter,span 不带 background)',
+      (tester) async {
+        late BuildContext ctx;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(brightness: Brightness.light),
+            home: Builder(
+              builder: (c) {
+                ctx = c;
+                return const SizedBox();
+              },
+            ),
+          ),
+        );
+        final scheme = Theme.of(ctx).colorScheme;
+        final result = flattener.flatten(
+          [const InlineCodeRun('git status')],
+          baseStyle,
+          context: ctx,
+        );
+        final span = codeLeafOf(result);
+        expect(span.text, 'git status');
+        expect(span.style?.fontFamily, 'FiraCode');
+        expect(span.style?.fontFamilyFallback, [
+          'monospace',
+          'Menlo',
+          'Courier',
+        ]);
+        // 0.88em
+        expect(span.style?.fontSize, closeTo(14 * 0.88, 0.01));
+        // 派生字色 onSurfaceVariant;背景由 InlineCodeBackgroundPainter 自绘 →
+        // span.style 不再带 background(否则只能直角、跨行裂块)。
+        expect(span.style?.color, scheme.onSurfaceVariant);
+        expect(
+          span.style?.background,
+          isNull,
+          reason: '背景移到 painter,span 不带 background',
+        );
+      },
+    );
 
     testWidgets('dark 主题也走派生字色(颜色自动跟随)', (tester) async {
       late BuildContext ctx;
@@ -375,7 +417,7 @@ void main() {
       expect(span.style?.background, isNull);
       // 字体/字号仍生效
       expect(span.style?.fontFamily, 'FiraCode');
-      expect(span.style?.fontSize, closeTo(11.9, 0.01));
+      expect(span.style?.fontSize, closeTo(14 * 0.88, 0.01));
     });
 
     test('与 link / text 混排顺序保留', () {

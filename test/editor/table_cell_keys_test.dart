@@ -280,4 +280,123 @@ void main() {
     expect(addBarOpacity(), greaterThan(0));
     await tester.pump(const Duration(seconds: 1));
   });
+
+  testWidgets('表格插入请求自动编辑后首帧即进编辑态，退出后重复请求同样可重新聚焦首格', (tester) async {
+    var n = 0;
+    final state = EditorState(
+      blocks: blockNodesToDoc(
+        ParagraphParser().parse(
+          '<p>前文</p><table><tbody><tr><td>首格</td><td>次格</td></tr></tbody></table><p>下一行</p>',
+        ),
+        () => 'e_${n++}',
+      ),
+    );
+    final editorFocus = FocusNode(debugLabel: 'TestFluxdoEditor');
+    addTearDown(state.dispose);
+    addTearDown(editorFocus.dispose);
+
+    final tableId = state.blocks[1].id;
+    final nextParaId = state.blocks[2].id;
+    state.updateSelection(
+      EditorSelection.collapsed(EditorPosition(blockId: nextParaId, offset: 0)),
+    );
+    expect(state.hasPendingIslandEdit, isFalse);
+    state.requestIslandEdit(tableId);
+    expect(state.hasPendingIslandEdit, isTrue);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: FluxdoEditor(
+              state: state,
+              focusNode: editorFocus,
+              autofocus: true,
+              onTableEdited: (_, _) {},
+            ),
+          ),
+        ),
+      ),
+    );
+    // 首帧挂载即进入编辑态，消费请求后 hasPendingIslandEdit 归零
+    expect(state.hasPendingIslandEdit, isFalse);
+    expect(find.byType(EditableText), findsOneWidget);
+
+    await tester.pump();
+    final firstField = tester.widget<EditableText>(find.byType(EditableText));
+    expect(firstField.controller.text, '首格');
+    expect(firstField.focusNode.hasFocus, isTrue);
+    expect(editorFocus.hasPrimaryFocus, isFalse);
+
+    // 失焦退出表格编辑态，把焦点切回主编辑器下一行
+    editorFocus.requestFocus();
+    await tester.pump();
+    await tester.pump();
+    expect(find.byType(EditableText), findsNothing);
+    expect(editorFocus.hasPrimaryFocus, isTrue);
+
+    // 通过递增 editRequestGeneration 再次请求同一表格进入首格编辑
+    state.requestIslandEdit(tableId);
+    await tester.pump();
+    await tester.pump();
+    final reopenedField = tester.widget<EditableText>(
+      find.byType(EditableText),
+    );
+    expect(reopenedField.controller.text, '首格');
+    expect(reopenedField.focusNode.hasFocus, isTrue);
+    expect(editorFocus.hasPrimaryFocus, isFalse);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('代码块请求自动编辑后首帧即进编辑态并聚焦代码框，退出后可再次触发', (tester) async {
+    var n = 0;
+    final state = EditorState(
+      blocks: blockNodesToDoc(
+        ParagraphParser().parse(
+          '<p>前文</p><pre><code class="lang-dart">print(1);</code></pre><p>下一行</p>',
+        ),
+        () => 'e_${n++}',
+      ),
+    );
+    final editorFocus = FocusNode(debugLabel: 'TestCodeEditor');
+    addTearDown(state.dispose);
+    addTearDown(editorFocus.dispose);
+
+    final codeId = state.blocks[1].id;
+    state.requestIslandEdit(codeId);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: FluxdoEditor(
+              state: state,
+              focusNode: editorFocus,
+              autofocus: true,
+              onCodeBlockEdited: (_, _, _) {},
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(find.byType(EditableText), findsWidgets);
+    await tester.pump();
+    expect(editorFocus.hasPrimaryFocus, isFalse);
+
+    // 切回主编辑器退出代码块编辑态
+    editorFocus.requestFocus();
+    await tester.pump();
+    await tester.pump();
+    expect(find.byType(EditableText), findsNothing);
+
+    // 再次请求自动编辑应重新进入代码框
+    state.requestIslandEdit(codeId);
+    await tester.pump();
+    await tester.pump();
+    expect(find.byType(EditableText), findsWidgets);
+    expect(editorFocus.hasPrimaryFocus, isFalse);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 }

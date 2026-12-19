@@ -183,7 +183,11 @@ void main() {
     select(s, 1, 2);
     expect(s.editor.exportMarkdown(), codec.serialize(source));
     expect(s.editor.copySelectionAsMarkdown(), '链');
-    final raw = (s.editor.blocks.first as TextBlock).content.text;
+    final raw = s.editor
+        .displayBlockFor(s.editor.blocks.first as TextBlock)
+        .content
+        .text;
+    expect((s.editor.blocks.first as TextBlock).content.text, '链接');
     final href = raw.indexOf('/x');
     expect(href, greaterThanOrEqualTo(0));
     select(s, href, href + 2);
@@ -209,7 +213,11 @@ void main() {
     addTearDown(s.dispose);
     s.editor.mode = EditorMode.ir;
     select(s, 1, 1);
-    final raw = (s.editor.blocks.first as TextBlock).content.text;
+    final raw = s.editor
+        .displayBlockFor(s.editor.blocks.first as TextBlock)
+        .content
+        .text;
+    expect((s.editor.blocks.first as TextBlock).content.text, '链接');
     expect(raw, contains('[链接]'));
     final before = s.editor.blocks.toList();
     select(s, 0, raw.length);
@@ -297,7 +305,11 @@ void main() {
     addTearDown(s.dispose);
     s.editor.mode = EditorMode.ir;
     select(s, 0, 0);
-    final raw = (s.editor.blocks.first as TextBlock).content.text;
+    final raw = s.editor
+        .displayBlockFor(s.editor.blocks.first as TextBlock)
+        .content
+        .text;
+    expect((s.editor.blocks.first as TextBlock).content.text, '甲 乙');
     expect(raw, startsWith('[甲]'));
     final end = raw.indexOf(')') + 1;
     select(s, 0, end);

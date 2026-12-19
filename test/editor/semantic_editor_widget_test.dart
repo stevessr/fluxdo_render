@@ -246,7 +246,10 @@ void main() {
     final source = _source();
     final session = SemanticEditorSession(source)..editor.mode = EditorMode.ir;
     final platform = await _mount(tester, session);
-    final literal = (session.editor.blocks.first as TextBlock).content.text;
+    final literal = session.editor
+        .displayBlockFor(session.editor.blocks.first as TextBlock)
+        .content
+        .text;
     final target = literal.indexOf('链接文字') + 1;
     while (session.editor.selection!.extent.offset < target) {
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
@@ -254,6 +257,14 @@ void main() {
     }
     expect(
       (session.editor.blocks.first as TextBlock).content.text,
+      '链接文字',
+      reason: '纯移光标不得改写 L1 权威块',
+    );
+    expect(
+      session.editor
+          .displayBlockFor(session.editor.blocks.first as TextBlock)
+          .content
+          .text,
       contains('[链接文字]'),
     );
     expect(session.tree.toJson(), source.toJson(), reason: '物化只改变表示');

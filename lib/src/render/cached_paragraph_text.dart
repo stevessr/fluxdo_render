@@ -55,6 +55,16 @@ import 'paragraph_warmup.dart';
 /// 直绘环境:除 FlattenResult 外影响排版结果的全部输入。
 @immutable
 class ParagraphEnv {
+  factory ParagraphEnv.of(BuildContext context, {TextAlign? textAlign}) {
+    final defaults = DefaultTextStyle.of(context);
+    return ParagraphEnv(
+      rootStyle: defaults.style,
+      textAlign: textAlign ?? defaults.textAlign ?? TextAlign.start,
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    );
+  }
+
   const ParagraphEnv({
     required this.rootStyle,
     required this.textAlign,
@@ -354,17 +364,8 @@ class CachedParagraphText extends MultiChildRenderObjectWidget {
   final TextAlign? textAlign;
   final ParagraphWarmupStyle? warmupStyle;
 
-  ParagraphEnv _env(BuildContext context) {
-    final defaults = DefaultTextStyle.of(context);
-    return ParagraphEnv(
-      rootStyle: defaults.style,
-      // Text 的对齐决策链:widget.textAlign ?? DefaultTextStyle.textAlign
-      // ?? TextAlign.start。
-      textAlign: textAlign ?? defaults.textAlign ?? TextAlign.start,
-      textDirection: Directionality.of(context),
-      textScaler: MediaQuery.textScalerOf(context),
-    );
-  }
+  ParagraphEnv _env(BuildContext context) =>
+      ParagraphEnv.of(context, textAlign: textAlign);
 
   ParagraphWarmupTracker _tracker(BuildContext context) =>
       ParagraphWarmupScope.maybeOf(context) ??

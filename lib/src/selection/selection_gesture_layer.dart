@@ -28,6 +28,7 @@ import 'selection_data.dart';
 import 'selection_exporter.dart';
 import 'selection_geometry.dart';
 import 'selection_registry.dart';
+import 'selection_viewport_insets.dart';
 import 'text_selection_rules.dart';
 
 class SelectionGestureLayer extends StatefulWidget {
@@ -37,6 +38,7 @@ class SelectionGestureLayer extends StatefulWidget {
     required this.onSelectionChanged,
     this.onHandlesShowRequest,
     this.onToolbarToggleRequest,
+    this.isOnSelectionHandle,
     required this.child,
   });
 
@@ -51,6 +53,11 @@ class SelectionGestureLayer extends StatefulWidget {
 
   /// iOS 单击落在已有选区上 → 上层 toggle 工具栏显隐(对齐 SDK :938)。
   final VoidCallback? onToolbarToggleRequest;
+
+  /// 全局坐标是否落在当前可见的选区拖拽手柄热区内。
+  /// 手柄采用 translucent 透传三击选段；此回调用于阻止单击轻触手柄误清选区，
+  /// 并避免按住手柄停顿时被底层长按劫持。
+  final bool Function(Offset globalPosition)? isOnSelectionHandle;
 
   final Widget child;
 
@@ -81,8 +88,17 @@ class _SelectionGestureLayerState extends State<SelectionGestureLayer>
       _shiftPressed = HardwareKeyboard.instance.isShiftPressed;
   void _onTapTrackReset() => _shiftPressed = false;
   void _cancelSelection() {
+    final wasDragging = _isDragging;
     _endDrag();
-    _clear();
+    final sel = widget.controller.selection;
+    if (sel != null && sel.isCollapsed) {
+      // 仅清理未形成范围的折叠落点；绝不把此前已稳定的非折叠选区误清
+      // （如移动端已有选区时停顿 >100ms 再滚屏、或桌面 Shift+点选微抖）。
+      _clear();
+    } else if (wasDragging && sel != null) {
+      // 拖选进行中被系统 PointerCancel 打断时，按当前已选范围收尾并停止保活。
+      _finish();
+    }
   }
 
   /// 拖拽进行中(drag/longPress 起→止)。期间:① 保活本 chunk(滚出视口也不
@@ -170,6 +186,8 @@ class _SelectionGestureLayerState extends State<SelectionGestureLayer>
       _autoScroller = SelectionEdgeAutoScroller(
         registry: widget.controller.registry,
         outerScrollable: scrollable,
+        outerViewportInsetsGetter: (rect) =>
+            SelectionViewportInsetsScope.resolveEffectiveInsets(context, rect),
         // 内部滚动器(代码块横滚)滚动一步后:其 position 不是 _scrollPosition,
         // 不会触发 _onScroll,这里显式按钉住的指针 re-extend(滚动扩选)。
         onScrolled: _onScroll,
@@ -390,10 +408,11 @@ class _SelectionGestureLayerState extends State<SelectionGestureLayer>
     _endDrag();
   }
 
-  void _cancelLongPress() {
+  void _onLongPressAcceptedCancel() {
     if (!_longPressActive) return;
     _longPressActive = false;
-    _cancelSelection();
+    _finish();
+    _endDrag();
   }
 
   // ── 鼠标:TapAndPan ────────────────────────────────────────
@@ -437,7 +456,9 @@ class _SelectionGestureLayerState extends State<SelectionGestureLayer>
     _beginDrag(d.globalPosition);
     final count = _rules.tapCount(d.consecutiveTapCount);
     if (count == 1) {
-      _collapseAt(d.globalPosition);
+      if (!_canShiftExtend) {
+        _collapseAt(d.globalPosition);
+      }
     } else if (_dragAnchor == null) {
       if (count == 2) {
         _startWordAt(d.globalPosition);
@@ -485,6 +506,11 @@ class _SelectionGestureLayerState extends State<SelectionGestureLayer>
   void _onTouchTapUp(TapDragUpDetails d) {
     final count = _rules.tapCount(d.consecutiveTapCount);
     if (count == 1) {
+      // 落点在手柄热区内（例如按手柄微调未超 slop 即松手）：不清选区，
+      // 同时仍保留 count==3 的三击选段透传。
+      if (widget.isOnSelectionHandle?.call(d.globalPosition) ?? false) {
+        return;
+      }
       if (_toggleToolbarOnSelection(d.globalPosition)) return;
       _clear();
     } else {
@@ -556,11 +582,15 @@ class _SelectionGestureLayerState extends State<SelectionGestureLayer>
                   ..dragStartBehavior = DragStartBehavior.down;
               },
             ),
-        // 触摸/触控笔:长按起选 + 词粒度拖拽扩展
-        LongPressGestureRecognizer:
-            GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
-              () => LongPressGestureRecognizer(
+        // 触摸/触控笔:长按起选 + 词粒度拖拽扩展（落点在手柄上时忽略指针，避免劫持手柄拖动）
+        _SelectionLongPressGestureRecognizer:
+            GestureRecognizerFactoryWithHandlers<
+              _SelectionLongPressGestureRecognizer
+            >(
+              () => _SelectionLongPressGestureRecognizer(
                 debugOwner: this,
+                shouldIgnorePointer: (pos) =>
+                    widget.isOnSelectionHandle?.call(pos) ?? false,
                 supportedDevices: const {
                   PointerDeviceKind.touch,
                   PointerDeviceKind.stylus,
@@ -570,20 +600,23 @@ class _SelectionGestureLayerState extends State<SelectionGestureLayer>
               (r) {
                 r
                   ..gestureSettings = gestureSettings
+                  ..shouldIgnorePointer = ((pos) =>
+                      widget.isOnSelectionHandle?.call(pos) ?? false)
+                  ..onPointerCancel = _onLongPressAcceptedCancel
                   ..onLongPressStart = _onLongPressStart
                   ..onLongPressMoveUpdate = _onLongPressMoveUpdate
-                  ..onLongPressEnd = _onLongPressEnd
-                  ..onLongPressCancel = _cancelLongPress;
+                  ..onLongPressEnd = _onLongPressEnd;
               },
             ),
         // 触摸连击:单击清除/toggle、双击选词、三击选段、双/三击拖扩
         // (对齐 SDK 的 TapAndHorizontalDragGestureRecognizer :683-715)。
-        RegionTapAndHorizontalDragGestureRecognizer:
+        _TouchSelectionTapAndDragGestureRecognizer:
             GestureRecognizerFactoryWithHandlers<
-              RegionTapAndHorizontalDragGestureRecognizer
+              _TouchSelectionTapAndDragGestureRecognizer
             >(
-              () => RegionTapAndHorizontalDragGestureRecognizer(
+              () => _TouchSelectionTapAndDragGestureRecognizer(
                 debugOwner: this,
+                shouldEagerDrag: (raw) => _rules.tapCount(raw) >= 2,
                 supportedDevices: const {
                   PointerDeviceKind.touch,
                   PointerDeviceKind.stylus,
@@ -593,8 +626,9 @@ class _SelectionGestureLayerState extends State<SelectionGestureLayer>
               (r) {
                 r
                   ..gestureSettings = gestureSettings
-                  // SDK 仅 iOS false;我们全平台 false:详情页外层有 AI 横滑
-                  // PageView,eager 抢横向拖会吃掉翻页手势(有意偏离)。
+                  ..shouldEagerDrag = ((raw) => _rules.tapCount(raw) >= 2)
+                  // 单指横滑保持 false 让路外层 AI 横滑 PageView；
+                  // 双/三击后的拖动在 addAllowedPointer 动态置 true 抢赢竞技场。
                   ..eagerVictoryOnDrag = false
                   ..onTapTrackStart = _onTapTrackStart
                   ..onTapTrackReset = _onTapTrackReset
@@ -610,5 +644,52 @@ class _SelectionGestureLayerState extends State<SelectionGestureLayer>
       },
       child: widget.child,
     );
+  }
+}
+
+/// 阅读态触摸长按识别器：落点在选区手柄热区时直接不参赛，防止按住手柄停顿
+/// 时被长按劫持；同时补齐已激活长按遭遇系统 PointerCancel 时的收尾回调。
+class _SelectionLongPressGestureRecognizer extends LongPressGestureRecognizer {
+  _SelectionLongPressGestureRecognizer({
+    this.shouldIgnorePointer,
+    super.debugOwner,
+    super.supportedDevices,
+  });
+
+  bool Function(Offset globalPosition)? shouldIgnorePointer;
+  VoidCallback? onPointerCancel;
+
+  @override
+  void addAllowedPointer(PointerDownEvent event) {
+    if (shouldIgnorePointer?.call(event.position) ?? false) return;
+    super.addAllowedPointer(event);
+  }
+
+  @override
+  void handlePrimaryPointer(PointerEvent event) {
+    super.handlePrimaryPointer(event);
+    if (event is PointerCancelEvent) {
+      onPointerCancel?.call();
+    }
+  }
+}
+
+/// 阅读态触摸连击识别器：单指横滑保持 `eagerVictoryOnDrag = false` 让路外层
+/// 翻页与侧滑返回；双击/三击后的拖动动态切为 `true`，避免在 100ms
+/// `kPressTimeout` 内快速拖选被外层滚动/翻页抢走或松手判败。
+class _TouchSelectionTapAndDragGestureRecognizer
+    extends RegionTapAndHorizontalDragGestureRecognizer {
+  _TouchSelectionTapAndDragGestureRecognizer({
+    this.shouldEagerDrag,
+    super.debugOwner,
+    super.supportedDevices,
+  });
+
+  bool Function(int rawTapCount)? shouldEagerDrag;
+
+  @override
+  void addAllowedPointer(PointerDownEvent event) {
+    super.addAllowedPointer(event);
+    eagerVictoryOnDrag = shouldEagerDrag?.call(consecutiveTapCount) ?? false;
   }
 }

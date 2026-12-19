@@ -23,6 +23,7 @@ class SelectableObjectBlock extends StatefulWidget {
     this.copyText,
     this.paintSelection = true,
     this.codeLanguage,
+    this.padding = EdgeInsets.zero,
   });
   final int documentOrder;
   final int chunkIndex;
@@ -32,6 +33,22 @@ class SelectableObjectBlock extends StatefulWidget {
   final bool paintSelection;
   final String? codeLanguage;
   final Widget child;
+  final EdgeInsets padding;
+
+  /// 让由外层计算的间距同时参与块选区命中。
+  SelectableObjectBlock withPadding(EdgeInsets padding) =>
+      SelectableObjectBlock(
+        key: key,
+        documentOrder: documentOrder,
+        text: text,
+        chunkIndex: chunkIndex,
+        isolateChildren: isolateChildren,
+        copyText: copyText,
+        paintSelection: paintSelection,
+        codeLanguage: codeLanguage,
+        padding: padding,
+        child: child,
+      );
 
   @override
   State<SelectableObjectBlock> createState() => _SelectableObjectBlockState();
@@ -47,6 +64,10 @@ class _SelectableObjectBlockState extends State<SelectableObjectBlock> {
     _children.dispose();
     super.dispose();
   }
+
+  Widget get _child => widget.isolateChildren
+      ? SelectionScope(controller: _children, child: widget.child)
+      : widget.child;
 
   @override
   Widget build(BuildContext context) => SelectableTextBox(
@@ -64,9 +85,9 @@ class _SelectableObjectBlockState extends State<SelectableObjectBlock> {
       ),
     ]),
     child: _ObjectBox(
-      child: widget.isolateChildren
-          ? SelectionScope(controller: _children, child: widget.child)
-          : widget.child,
+      child: widget.padding == EdgeInsets.zero
+          ? _child
+          : Padding(padding: widget.padding, child: _child),
     ),
   );
 }

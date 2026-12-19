@@ -95,8 +95,23 @@ void main() {
             .marks
             .single
             .kind,
-        MarkKind.monospaceStyle,
+        MarkKind.kbd,
       );
+    });
+
+    test('连续按键折叠后各自独立，改一个键名不影响相邻按键', () {
+      final folded = spinInlineMarks(
+        content('<kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>.</kbd>'),
+        caret: 0,
+        guardAtCaret: false,
+      ).content;
+      List<String> labels(EditableTextContent value) => [
+        for (final m in value.marks)
+          if (m.kind == MarkKind.kbd) value.text.substring(m.start, m.end),
+      ];
+      expect(labels(folded), ['Ctrl', 'Shift', '.']);
+      expect(labels(folded.replace(4, 5, 's')), ['Ctrl', 'shift', '.']);
+      expect(labels(folded.replace(4, 9, 'Alt')), ['Ctrl', 'Alt', '.']);
     });
   });
 
@@ -267,38 +282,46 @@ void main() {
       ])
         ..mode = EditorMode.ir;
       addTearDown(s.dispose);
-      // 光标落进 label 中间 → updateSelection 单点收口自动物化
+      // 光标落进 label 中间 → 混合路线 B'：派生活跃源缓冲展开，L1 权威块零改写
+      final revBefore = s.docRevision;
       s.updateSelection(const EditorSelection.collapsed(
           EditorPosition(blockId: 'e_0', offset: 5)));
-      var c = (s.blocks.first as TextBlock).content;
-      expect(c.text, 'go [here](/t/1) now');
-      expect(c.marks, isEmpty);
+      var l1 = (s.blocks.first as TextBlock).content;
+      var display = s.displayBlockFor(s.blocks.first as TextBlock).content;
+      expect(l1.text, 'go here now', reason: '纯移光标不得改写 L1 权威块');
+      expect(s.docRevision, revBefore);
+      expect(display.text, 'go [here](/t/1) now');
+      expect(display.marks, isEmpty);
       expect(s.selection!.extent.offset, 6, reason: 'label 内原位平移 +1');
-      // 光标在字面内移动/编辑:caret 守卫挡住,不折
-      final closeParen = c.text.indexOf(')');
+      // 光标在源缓冲内移动/编辑：展示态保持展开，L1 同步更新为折叠 link
+      final closeParen = display.text.indexOf(')');
       s.updateSelection(EditorSelection.collapsed(
           EditorPosition(blockId: 'e_0', offset: closeParen)));
       s.insertText('23');
-      c = (s.blocks.first as TextBlock).content;
-      expect(c.text, 'go [here](/t/123) now', reason: 'href 直接可编辑');
-      // 光标离开 → updateSelection 收口折叠回 link
+      display = s.displayBlockFor(s.blocks.first as TextBlock).content;
+      l1 = (s.blocks.first as TextBlock).content;
+      expect(display.text, 'go [here](/t/123) now', reason: 'href 直接可编辑');
+      expect(l1.text, 'go here now');
+      expect(l1.marks.singleWhere((m) => m.kind == MarkKind.link).attr, '/t/123');
+      // 光标移出 → 语法对不再命中揭示偏移（折叠渲染），L1 保持更新后的 link
       s.updateSelection(EditorSelection.collapsed(
-          EditorPosition(blockId: 'e_0', offset: c.length)));
-      c = (s.blocks.first as TextBlock).content;
-      expect(c.text, 'go here now');
-      final link = c.marks.singleWhere((m) => m.kind == MarkKind.link);
+          EditorPosition(blockId: 'e_0', offset: display.length)));
+      l1 = (s.blocks.first as TextBlock).content;
+      expect(l1.text, 'go here now');
+      final link = l1.marks.singleWhere((m) => m.kind == MarkKind.link);
       expect(link.attr, '/t/123');
-      // undo:物化/折叠不进历史,一步回到「编辑 href 之前」;快照是
-      // 编辑发生时的物化态(光标也恢复在字面区内 = 展开态成立),字面
-      // 保持显示;光标移开后照常折叠回原 link。
+      // undo: 展开/折叠不进历史，一步回到编辑 href 之前
       s.undo();
-      var r = (s.blocks.first as TextBlock).content;
-      expect(r.text, 'go [here](/t/1) now');
+      var rDisplay = s.displayBlockFor(s.blocks.first as TextBlock).content;
+      var rL1 = (s.blocks.first as TextBlock).content;
+      expect(rDisplay.text, 'go [here](/t/1) now');
+      expect(rL1.text, 'go here now');
+      expect(rL1.marks.single.attr, '/t/1');
       s.updateSelection(EditorSelection.collapsed(
-          EditorPosition(blockId: 'e_0', offset: r.length)));
-      r = (s.blocks.first as TextBlock).content;
-      expect(r.text, 'go here now');
-      expect(r.marks.single.attr, '/t/1');
+          EditorPosition(blockId: 'e_0', offset: rDisplay.length)));
+      rL1 = (s.blocks.first as TextBlock).content;
+      expect(rL1.text, 'go here now');
+      expect(rL1.marks.single.attr, '/t/1');
     });
 
     test('wysiwyg:光标进 link 不物化', () {

@@ -13,11 +13,13 @@ import 'package:flutter/widgets.dart';
 import '../selection/selection_auto_scroller.dart';
 import '../selection/selection_data.dart';
 import '../selection/selection_exporter.dart';
+import '../selection/selection_geometry.dart';
 import '../selection/selection_gesture_layer.dart';
 import '../selection/selection_handles.dart';
 import '../selection/selection_navigator.dart';
 import '../selection/selection_registry.dart';
 import '../selection/selection_toolbar.dart';
+import '../selection/selection_viewport_insets.dart';
 
 class SelectionContentLayer extends StatefulWidget {
   const SelectionContentLayer({
@@ -29,6 +31,7 @@ class SelectionContentLayer extends StatefulWidget {
     required this.child,
     this.onDecryptRequest,
     this.decryptTextDetector,
+    this.resolveTableFullscreenAction,
     this.chunkIndex = 0,
   });
 
@@ -40,6 +43,10 @@ class SelectionContentLayer extends StatefulWidget {
   /// 「解密」回调与密文特征判定(主项目注入;null 时 toolbar 不显示该按钮)
   final DecryptRequestCallback? onDecryptRequest;
   final DecryptTextDetector? decryptTextDetector;
+
+  /// 根据当前选区解析表格全屏动作（选区落在表格内时返回打开全屏的回调）。
+  final VoidCallback? Function(DocumentSelection selection)?
+      resolveTableFullscreenAction;
   final Widget child;
 
   /// 本层所在 chunk 的文档序号(整帖渲染为 0)。用于尺寸变化后判断「本层是否
@@ -52,9 +59,29 @@ class SelectionContentLayer extends StatefulWidget {
 }
 
 class _SelectionContentLayerState extends State<SelectionContentLayer>
-    with WidgetsBindingObserver {
+    with WidgetsBindingObserver, AutomaticKeepAliveClientMixin {
+  /// 同一个 SelectionController（如长帖多 chunk）下当前挂载的全部选区内容层。
+  /// 用于焦点归属判定（同帖 chunk 间切换焦点不误清共享选区）、跨 chunk 浮层交接
+  /// 以及跨 chunk 手柄命中检测。
+  static final Map<SelectionController, Set<_SelectionContentLayerState>>
+      _layersByController = {};
+
   SelectionToolbar? _toolbar;
   SelectionHandlesController? _handles;
+
+  /// 仅在手柄拖动期间保活宿主 chunk/post，防止边缘自动滚动把托管手柄的
+  /// 本层滚出 cacheExtent 被 sliver 回收而中断拖拽；松手即释放，不保活
+  /// settled 选区。
+  bool _isHandleDragging = false;
+
+  @override
+  bool get wantKeepAlive => _isHandleDragging;
+
+  void _setHandleDragging(bool dragging) {
+    if (_isHandleDragging == dragging) return;
+    _isHandleDragging = dragging;
+    updateKeepAlive();
+  }
 
   /// 接收键盘事件的焦点节点 —— 不 autofocus(避免抢主项目焦点),点选/长按产出
   /// 选区时 requestFocus,后续 Cmd/Ctrl+A、Shift+方向 才进得来。
@@ -65,6 +92,10 @@ class _SelectionContentLayerState extends State<SelectionContentLayer>
 
   /// 上次滚动像素值,用于算单帧 delta 给 toolbar 做滞后补偿(消滚动抖动)。
   double _lastScrollPixels = 0;
+
+  /// 滚动滞后补偿归零的帧后同步状态:避免最后一次滚动/jumpTo 后补偿值残留在浮层上。
+  bool _scrollSettleScheduled = false;
+  int _scrollSettleGeneration = 0;
 
   /// 托柄拖动的边缘自动滚(外层页面 + 拖拽点所在块的内部滚动器,如代码块
   /// 横滚)。SDK 托柄拖出视口边缘会自动滚(每个 Scrollable 的
@@ -78,6 +109,7 @@ class _SelectionContentLayerState extends State<SelectionContentLayer>
   @override
   void initState() {
     super.initState();
+    _registerLayer(widget.controller);
     // 监听 controller:被全局协调器(其他帖起选)外部清空时,收掉本帖 toolbar
     // + 手柄;手柄拖动改选区时刷新手柄/toolbar 位置。
     widget.controller.addListener(_onControllerChanged);
@@ -89,8 +121,42 @@ class _SelectionContentLayerState extends State<SelectionContentLayer>
     WidgetsBinding.instance.addObserver(this);
   }
 
+  @override
+  void didUpdateWidget(covariant SelectionContentLayer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.controller, widget.controller)) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      _unregisterLayer(oldWidget.controller);
+      _handleAutoScroller?.stop();
+      _setHandleDragging(false);
+      _toolbar?.hide();
+      _toolbar = null;
+      _handles?.dispose();
+      _handles = null;
+      _registerLayer(widget.controller);
+      widget.controller.addListener(_onControllerChanged);
+    }
+  }
+
+  void _registerLayer(SelectionController controller) {
+    _layersByController.putIfAbsent(controller, () => {}).add(this);
+  }
+
+  void _unregisterLayer(SelectionController controller) {
+    final peers = _layersByController[controller];
+    if (peers == null) return;
+    peers.remove(this);
+    if (peers.isEmpty) _layersByController.remove(controller);
+  }
+
   void _onFocusChanged() {
     if (_focusNode.hasFocus) return;
+    // 同帖多 chunk 共享同一个 SelectionController：焦点切换到同作用域内另一个
+    // chunk 时，整体选区仍在焦内，不应由旧 chunk 的失焦回调清空共享选区。
+    final peers = _layersByController[widget.controller];
+    if (peers != null && peers.any((layer) => layer._focusNode.hasFocus)) {
+      return;
+    }
     // 仅前台失焦才清(对齐 SDK:app 切后台的失焦不清,回前台选区仍在)。
     if (SchedulerBinding.instance.lifecycleState == AppLifecycleState.resumed) {
       widget.controller.clear();
@@ -134,6 +200,8 @@ class _SelectionContentLayerState extends State<SelectionContentLayer>
     _toolbar?.hide();
     _toolbar = null;
     if (widget.controller.selection == null) {
+      _handleAutoScroller?.stop();
+      _setHandleDragging(false);
       _handles?.hide();
     } else {
       // 选区变(含手柄拖动):刷新手柄位置。
@@ -161,11 +229,79 @@ class _SelectionContentLayerState extends State<SelectionContentLayer>
       _handleAutoScroller = SelectionEdgeAutoScroller(
         registry: widget.controller.registry,
         outerScrollable: scrollable,
+        outerViewportInsetsGetter: (rect) =>
+            SelectionViewportInsetsScope.resolveEffectiveInsets(context, rect),
         // 滚动一步后按钉住的拖拽点重新命中(外层滚动另有 _onScroll 跟随
         // toolbar/手柄;内部滚动器滚动只能靠这里驱动扩选)。
         onScrolled: () => _handles?.reapplyDrag(),
       );
     }
+  }
+
+  bool _isChunkVisible() {
+    if (!mounted) return false;
+    final ro = context.findRenderObject();
+    if (ro is! RenderBox || !ro.attached || !ro.hasSize) return false;
+    final transform = ro.getTransformTo(null);
+    if (transform.storage[15] == 0.0) return false;
+    final tl = MatrixUtils.transformPoint(transform, Offset.zero);
+    if (!tl.dx.isFinite || !tl.dy.isFinite) return false;
+    final rect = tl & ro.size;
+    if (rect.isEmpty) return false;
+    final overlay = Overlay.maybeOf(context, rootOverlay: true);
+    final overlayBox = overlay?.context.findRenderObject();
+    if (overlayBox is! RenderBox ||
+        !overlayBox.attached ||
+        !overlayBox.hasSize) {
+      return true;
+    }
+    final viewport = overlayBox.localToGlobal(Offset.zero) & overlayBox.size;
+    return rect.overlaps(viewport);
+  }
+
+  static _SelectionContentLayerState? _pickHostLayer(
+    SelectionController controller,
+    DocumentSelection sel,
+  ) {
+    final peers = _layersByController[controller];
+    if (peers == null || peers.isEmpty) return null;
+    _SelectionContentLayerState? baseVisible;
+    _SelectionContentLayerState? anyVisible;
+    for (final layer in peers) {
+      if (!layer.mounted || !layer._isChunkVisible()) continue;
+      if (layer.widget.chunkIndex == sel.extent.blockId.chunkIndex) {
+        return layer;
+      }
+      if (layer.widget.chunkIndex == sel.base.blockId.chunkIndex) {
+        baseVisible ??= layer;
+      }
+      anyVisible ??= layer;
+    }
+    return baseVisible ?? anyVisible;
+  }
+
+  void _hidePeerOverlays() {
+    final peers = _layersByController[widget.controller];
+    if (peers == null) return;
+    for (final peer in peers) {
+      if (identical(peer, this)) continue;
+      peer._toolbar?.hide();
+      peer._toolbar = null;
+      peer._handles?.hide();
+    }
+  }
+
+  bool _isPointOnAnyHandle(Offset global) {
+    final peers = _layersByController[widget.controller];
+    if (peers != null) {
+      for (final layer in peers) {
+        if (layer._handles?.containsGlobalPoint(global) ?? false) {
+          return true;
+        }
+      }
+      return false;
+    }
+    return _handles?.containsGlobalPoint(global) ?? false;
   }
 
   void _onSelectionChanged(SelectionData? data, {bool fromTouch = false}) {
@@ -175,6 +311,25 @@ class _SelectionContentLayerState extends State<SelectionContentLayer>
       _handles?.hide();
       return;
     }
+    // 长帖跨 chunk 滚动拖选时,起选 chunk 可能已滚出视口(仅靠拖拽期 keepAlive
+    // 暂留,松手即被回收)。直接把焦点/手柄/工具栏交由当前在屏的终点 chunk 承载,
+    // 避免起选 chunk 下一帧 dispose 把刚弹出的浮层关掉。
+    final sel = widget.controller.selection;
+    if (sel != null && !_isChunkVisible()) {
+      final host = _pickHostLayer(widget.controller, sel);
+      if (host != null && !identical(host, this)) {
+        _handles?.hide();
+        host._presentSelection(data, fromTouch: fromTouch);
+        return;
+      }
+    }
+    _presentSelection(data, fromTouch: fromTouch);
+  }
+
+  void _presentSelection(SelectionData data, {required bool fromTouch}) {
+    _hidePeerOverlays();
+    _toolbar?.hide();
+    _toolbar = null;
     // 选区产生 → 抢键盘焦点,后续 Cmd/Ctrl+A、Shift+方向 才进得来。
     _focusNode.requestFocus();
     // 移动端(触摸选区)显示拖拽手柄;鼠标/触控板选区不显示。
@@ -194,21 +349,52 @@ class _SelectionContentLayerState extends State<SelectionContentLayer>
     return _handles ??= SelectionHandlesController(
       context: context,
       controller: widget.controller,
-      // 拖手柄时隐藏 toolbar(不挡视线/放大镜),松手后按新选区重定位重显。
-      onDragStart: () => _toolbar?.hide(),
-      // 拖拽点移动:驱动边缘自动滚(页面纵滚 + 代码块横滚等内部滚动器)。
+      // 拖手柄时隐藏 toolbar(不挡视线/放大镜),并保活宿主避免自动滚回收断流。
+      onDragStart: () {
+        _setHandleDragging(true);
+        _toolbar?.hide();
+      },
+      // 手指移动:驱动边缘自动滚(页面纵滚 + 代码块横滚等内部滚动器)。
       onDragMove: (global) => _handleAutoScroller?.update(global),
       onDragEnd: () {
         _handleAutoScroller?.stop();
-        _reshowToolbarForCurrentSelection();
+        _setHandleDragging(false);
+        _finishHandleDrag();
+      },
+      onDragCancel: () {
+        _handleAutoScroller?.stop();
+        if (mounted) {
+          _setHandleDragging(false);
+        } else {
+          _isHandleDragging = false;
+        }
       },
     );
+  }
+
+  /// 手柄拖动松手收尾：若本 chunk 已随自动滚动离开视口，直接把焦点/手柄/
+  /// 工具栏交接给当前在屏 chunk，避免取消保活后下一帧回收清掉浮层。
+  void _finishHandleDrag() {
+    final sel = widget.controller.selection;
+    if (sel != null && !sel.isCollapsed && !_isChunkVisible()) {
+      final host = _pickHostLayer(widget.controller, sel);
+      if (host != null && !identical(host, this)) {
+        final data = host._exporter.export(sel);
+        _handles?.hide();
+        if (data != null) {
+          host._presentSelection(data, fromTouch: true);
+          return;
+        }
+      }
+    }
+    _reshowToolbarForCurrentSelection();
   }
 
   /// iOS 长按/双击**按下**即显托柄(无 toolbar,对齐 SDK :1005-1009);
   /// Android 仍在松手 [_onSelectionChanged] 时显示。
   void _showHandlesEarly() {
     if (widget.controller.selection == null) return;
+    _hidePeerOverlays();
     _focusNode.requestFocus();
     _ensureHandles().show();
   }
@@ -270,6 +456,18 @@ class _SelectionContentLayerState extends State<SelectionContentLayer>
               widget.controller.clear();
             },
       decryptTextDetector: widget.decryptTextDetector,
+      tableFullscreenActionResolver: widget.resolveTableFullscreenAction == null
+          ? null
+          : () {
+              final sel = widget.controller.selection;
+              if (sel == null) return null;
+              final action = widget.resolveTableFullscreenAction!(sel);
+              if (action == null) return null;
+              return () {
+                widget.controller.clear();
+                action();
+              };
+            },
       onCopied: () {
         widget.onCopyToast?.call();
         widget.controller.clear(); // 复制后清选区(与引用/复制引用一致)
@@ -317,18 +515,141 @@ class _SelectionContentLayerState extends State<SelectionContentLayer>
     if (sel == null) return;
     _toolbar?.reposition(_exporter.export(sel), yCompensation: delta);
     _handles?.update(yCompensation: delta);
+    if (_toolbar != null || (_handles?.isShowing ?? false)) {
+      _scheduleScrollSettleSync();
+    }
+  }
+
+  /// 滚动停下后的下一帧兜底归零补偿并按最新布局几何对齐浮层:
+  /// 无论是 jumpTo 还是手松停滚,静止态下均不残留上一帧的补偿偏移。
+  void _scheduleScrollSettleSync() {
+    final gen = ++_scrollSettleGeneration;
+    if (_scrollSettleScheduled) return;
+    _scrollSettleScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scrollSettleScheduled = false;
+      if (!mounted) return;
+      if (gen != _scrollSettleGeneration) {
+        // 期间又有新滚动到来,顺延到最新一轮停滚后再归零。
+        _scheduleScrollSettleSync();
+        return;
+      }
+      final sel = widget.controller.selection;
+      if (sel == null || sel.isCollapsed) return;
+      _toolbar?.reposition(_exporter.export(sel));
+      _handles?.update();
+    });
+  }
+
+  static ScrollableState? _scrollableForNotification(
+    ScrollNotification notification,
+  ) {
+    final ctx = notification.context;
+    if (ctx == null || !ctx.mounted) return null;
+    if (ctx is StatefulElement && ctx.state is ScrollableState) {
+      return ctx.state as ScrollableState;
+    }
+    return Scrollable.maybeOf(ctx);
+  }
+
+  /// 监听后代内部滚动容器（表格横滚、代码块横/纵滚、虚拟化大表格纵滚）:
+  /// 同步刷新托管浮层的 SelectionContentLayer（含跨 chunk 场景）中的手柄与
+  /// 工具栏位置，绝不拦截事件冒泡。
+  bool _onInteriorScrollNotification(ScrollNotification notification) {
+    final sel = widget.controller.selection;
+    if (sel == null || sel.isCollapsed) return false;
+    final isUpdate = notification is ScrollUpdateNotification;
+    final isSettle =
+        notification is ScrollEndNotification ||
+        notification is ScrollMetricsNotification;
+    if (!isUpdate && !isSettle) return false;
+
+    final scrollable = _scrollableForNotification(notification);
+    var scopedComp = Offset.zero;
+    if (isUpdate) {
+      final delta = notification.scrollDelta ?? 0;
+      if (delta != 0) {
+        scopedComp = notification.metrics.axis == Axis.horizontal
+            ? Offset(delta, 0)
+            : Offset(0, delta);
+      }
+    }
+
+    final peers = _layersByController[widget.controller];
+    final targets = (peers == null || peers.isEmpty) ? [this] : peers;
+    for (final layer in targets) {
+      if (!layer.mounted) continue;
+      final hasToolbar = layer._toolbar != null;
+      final hasHandles = layer._handles?.isShowing ?? false;
+      if (!hasToolbar && !hasHandles) continue;
+      if (hasToolbar) {
+        layer._toolbar!.reposition(
+          layer._exporter.export(
+            sel,
+            scopedScrollable: isUpdate ? scrollable : null,
+            scopedCompensation: scopedComp,
+          ),
+        );
+      }
+      if (hasHandles) {
+        layer._handles!.update(
+          scopedScrollable: isUpdate ? scrollable : null,
+          scopedCompensation: scopedComp,
+        );
+      }
+      layer._scheduleScrollSettleSync();
+    }
+    return false;
   }
 
   @override
   void dispose() {
+    final controller = widget.controller;
+    final hadToolbar = _toolbar != null;
+    final hadHandles = _handles?.isShowing ?? false;
+    final selAtDispose = controller.selection;
+    final shouldHandoff = (hadToolbar || hadHandles) &&
+        selAtDispose != null &&
+        !selAtDispose.isCollapsed;
+    _unregisterLayer(controller);
     WidgetsBinding.instance.removeObserver(this);
-    widget.controller.removeListener(_onControllerChanged);
+    controller.removeListener(_onControllerChanged);
     _scrollPosition?.removeListener(_onScroll);
     _handleAutoScroller?.stop();
     _focusNode.removeListener(_onFocusChanged);
     _focusNode.dispose();
+    _isHandleDragging = false;
     _toolbar?.hide();
-    _handles?.hide();
+    _toolbar = null;
+    _handles?.dispose();
+    _handles = null;
+    if (shouldHandoff &&
+        (_layersByController[controller]?.isNotEmpty ?? false)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final sel = controller.selection;
+        if (sel == null || sel.isCollapsed) return;
+        final peers = _layersByController[controller];
+        if (peers == null || peers.isEmpty) return;
+        if (peers.any(
+          (layer) =>
+              layer._toolbar != null || (layer._handles?.isShowing ?? false),
+        )) {
+          return;
+        }
+        final host = _pickHostLayer(controller, sel);
+        if (host == null || !host.mounted) return;
+        final data = host._exporter.export(sel);
+        if (data == null) return;
+        host._focusNode.requestFocus();
+        if (hadHandles) {
+          host._ensureHandles().show();
+        }
+        if (hadToolbar) {
+          host._toolbar = host._buildToolbar();
+          host._toolbar!.show(data);
+        }
+      });
+    }
     super.dispose();
   }
 
@@ -341,6 +662,7 @@ class _SelectionContentLayerState extends State<SelectionContentLayer>
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     // TapRegion:点选区/toolbar(同 groupId)**之外**的任意处 → 清除选区。
     // groupId 用本 controller 实例,各 post 独立组;toolbar 的 OverlayEntry 也
     // 用同 groupId(见 SelectionToolbar),故点 toolbar 不算 outside。
@@ -372,12 +694,16 @@ class _SelectionContentLayerState extends State<SelectionContentLayer>
             widget.controller.clear();
           }
         },
-        child: SelectionGestureLayer(
-          controller: widget.controller,
-          onSelectionChanged: _onSelectionChanged,
-          onHandlesShowRequest: _showHandlesEarly,
-          onToolbarToggleRequest: _toggleToolbar,
-          child: widget.child,
+        child: NotificationListener<ScrollNotification>(
+          onNotification: _onInteriorScrollNotification,
+          child: SelectionGestureLayer(
+            controller: widget.controller,
+            onSelectionChanged: _onSelectionChanged,
+            onHandlesShowRequest: _showHandlesEarly,
+            onToolbarToggleRequest: _toggleToolbar,
+            isOnSelectionHandle: _isPointOnAnyHandle,
+            child: widget.child,
+          ),
         ),
       ),
     );

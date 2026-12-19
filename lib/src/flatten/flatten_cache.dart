@@ -29,8 +29,10 @@ library;
 
 import 'dart:collection';
 
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:material_ui/material_ui.dart';
 
+import '../config/render_style.dart';
 import '../node/inline_node.dart';
 import 'inline_flattener.dart';
 
@@ -166,27 +168,51 @@ class FlattenThemeKey {
   const FlattenThemeKey({
     required this.primary,
     required this.onSurfaceVariant,
+    required this.brightness,
+    this.fontWeightAxisMap,
+    this.headingFontFamily,
+    this.headingFontWeightAxisMap,
   });
 
   factory FlattenThemeKey.fromTheme(ThemeData theme) {
     final scheme = theme.colorScheme;
+    final renderStyle = FluxdoRenderStyle.of(theme);
     return FlattenThemeKey(
       primary: scheme.primary,
       onSurfaceVariant: scheme.onSurfaceVariant,
+      brightness: theme.brightness,
+      fontWeightAxisMap: renderStyle.fontWeightAxisMap,
+      headingFontFamily: renderStyle.headingFontFamily,
+      headingFontWeightAxisMap: renderStyle.headingFontWeightAxisMap,
     );
   }
 
   final Color primary;
   final Color onSurfaceVariant;
+  final Brightness brightness;
+  final Map<int, double>? fontWeightAxisMap;
+  final String? headingFontFamily;
+  final Map<int, double>? headingFontWeightAxisMap;
 
   @override
   bool operator ==(Object other) =>
       other is FlattenThemeKey &&
       other.primary == primary &&
-      other.onSurfaceVariant == onSurfaceVariant;
+      other.onSurfaceVariant == onSurfaceVariant &&
+      other.brightness == brightness &&
+      mapEquals(other.fontWeightAxisMap, fontWeightAxisMap) &&
+      other.headingFontFamily == headingFontFamily &&
+      mapEquals(other.headingFontWeightAxisMap, headingFontWeightAxisMap);
 
   @override
-  int get hashCode => Object.hash(primary, onSurfaceVariant);
+  int get hashCode => Object.hash(
+    primary,
+    onSurfaceVariant,
+    brightness,
+    fontWeightAxisMapHash(fontWeightAxisMap),
+    headingFontFamily,
+    fontWeightAxisMapHash(headingFontWeightAxisMap),
+  );
 }
 
 class _FlattenKey {

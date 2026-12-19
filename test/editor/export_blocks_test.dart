@@ -32,7 +32,12 @@ void main() {
         EditorPosition(blockId: 'e_0', offset: 4),
       ),
     );
-    expect((state.blocks.single as TextBlock).content.text, raw);
+    // 混合路线 B'：L1 权威块保持折叠态，活跃块源缓冲展开为可编辑源语法。
+    expect((state.blocks.single as TextBlock).content.text, url);
+    expect(
+      state.displayBlockFor(state.blocks.single as TextBlock).content.text,
+      raw,
+    );
     return state;
   }
 

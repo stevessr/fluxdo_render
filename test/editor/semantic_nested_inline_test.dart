@@ -62,15 +62,19 @@ void main() {
       session.dispose();
     }
   });
-  test('check 保持可编辑字面量且回写勾选属性', () {
+  test('任务框占一个编辑位置，切换时回写勾选属性并保留其他属性', () {
     final source = SemanticNode('doc', content: [SemanticNode('paragraph', content: [
       SemanticNode('check', attrs: {'checked': false, '未知': 1}),
     ])]);
     final projection = SemanticEditorProjection.project(source);
     final block = projection.blocks.single as TextBlock;
-    expect(block.content.text, '[ ]');
-    expect(block.content.atoms, isEmpty);
-    final tree = projection.synchronize([block.copyWith(content: block.content.replace(1, 2, 'x'))]);
+    expect(block.content.length, 1);
+    expect(block.content.atoms[0], const ChecklistRun(checked: false));
+    final tree = projection.synchronize([
+      block.copyWith(
+        content: block.content.replaceAtom(0, const ChecklistRun(checked: true)),
+      ),
+    ]);
     expect(tree.content.single.content.single.attrs['checked'], true);
     expect(tree.content.single.content.single.attrs['未知'], 1);
   });

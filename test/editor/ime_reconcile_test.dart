@@ -485,10 +485,10 @@ void main() {
   });
 
   group('ir spin 经 IME 通道(移动端退格主通道)', () {
-    test('IME 退格删出完整对:光标驻留保持字面,失焦收口折叠', () {
+    test('IME 退格删出完整对:光标驻留保持源缓冲展开,L1 同步折叠且失焦收口', () {
       // 文档 '**bold**x',IME 退格删掉尾 'x' → '**bold**' 是完整字面对。
-      // 闭区间守卫(Vditor「移出才折叠」):caret 贴在字面区边界(9)
-      // 仍驻留,imeReplace 落地不折;失焦(选区置空)收口才折叠。
+      // 混合路线 B'：源缓冲保持 '**bold**' 展开供光标驻留，L1 权威块同步折叠；
+      // 失焦收口后释放源缓冲，展示态与 L1 均为 strong。
       final (state, ime) = makeAttached(paragraphs: ['**bold**x'], caret: 9);
       state.mode = EditorMode.ir;
       ime.updateEditingValue(TextEditingValue(
@@ -496,28 +496,41 @@ void main() {
         selection: const TextSelection.collapsed(offset: 9),
         composing: TextRange.empty,
       ));
-      var c = (state.blocks[0] as TextBlock).content;
-      expect(c.text, '**bold**', reason: '光标驻留字面区,不立即折叠');
-      expect(c.marks, isEmpty);
-      // 失焦收口 → 折叠为 strong
+      var display = state.displayBlockFor(state.blocks[0] as TextBlock).content;
+      expect(display.text, '**bold**', reason: '光标驻留活跃源缓冲保持展开');
+      expect(display.marks, isEmpty);
+      var l1 = (state.blocks[0] as TextBlock).content;
+      expect(l1.text, 'bold', reason: '非 composing 真实编辑实时无损折叠回 L1');
+      expect(l1.marks.single.kind, MarkKind.strong);
+      // 失焦收口 → 释放源缓冲，展示态与 L1 均为 strong
       state.updateSelection(null);
-      c = (state.blocks[0] as TextBlock).content;
-      expect(c.text, 'bold');
-      expect(c.marks.single.kind, MarkKind.strong);
+      display = state.displayBlockFor(state.blocks[0] as TextBlock).content;
+      l1 = (state.blocks[0] as TextBlock).content;
+      expect(display.text, 'bold');
+      expect(l1.text, 'bold');
+      expect(l1.marks.single.kind, MarkKind.strong);
     });
 
-    test('composing 活跃时不 spin(预编辑文本是临时的)', () {
+    test('composing 活跃时不 spin(预编辑文本停留脏源缓冲，不写回 L1)', () {
       final (state, ime) = makeAttached(paragraphs: ['**bold*'], caret: 7);
       state.mode = EditorMode.ir;
+      final revBefore = state.docRevision;
       // 拼音进行中,文本恰好拼出 '**bold**'(composing 覆盖尾部)
       ime.updateEditingValue(TextEditingValue(
         text: '$pad**bold**',
         selection: const TextSelection.collapsed(offset: 9),
         composing: const TextRange(start: 8, end: 9),
       ));
-      final c = (state.blocks[0] as TextBlock).content;
-      expect(c.text, '**bold**', reason: 'composing 中不折叠');
-      expect(c.marks, isEmpty);
+      final display =
+          state.displayBlockFor(state.blocks[0] as TextBlock).content;
+      expect(display.text, '**bold**', reason: 'composing 中活跃源缓冲不折叠');
+      expect(display.marks, isEmpty);
+      expect(state.docRevision, revBefore, reason: 'composing 中不写回 L1 权威块');
+      // 主动 flush 后安全折叠回 L1
+      state.flushIrActiveBlock();
+      final l1 = (state.blocks[0] as TextBlock).content;
+      expect(l1.text, 'bold');
+      expect(l1.marks.single.kind, MarkKind.strong);
     });
 
     test('wysiwyg 下 IME 删出完整对不折叠', () {

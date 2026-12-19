@@ -29,7 +29,34 @@ SemanticNode _exportSemanticTree(
     return node.copy(content: children);
   }
 
-  return visit(p.source, '') ?? SemanticNode('doc');
+  final result = visit(p.source, '') ?? SemanticNode('doc');
+  if (selected == null ||
+      result.content.any((n) => n.type == 'footnote_block')) {
+    return result;
+  }
+  // 复制行内脚注时同步裁剪其正文，避免只得到一个没有定义的数字引用。
+  final section = p.source.content
+      .where((n) => n.type == 'footnote_block')
+      .firstOrNull;
+  if (section == null) return result;
+  final ids = <int>{};
+  void collect(SemanticNode node) {
+    if (node.type == 'footnote_ref' && node.attrs['label'] == null) {
+      ids.add(node.attrs['id'] as int);
+    }
+    for (final child in node.content) {
+      collect(child);
+    }
+  }
+  collect(result);
+  if (ids.isEmpty) return result;
+  return result.copy(content: [
+    ...result.content,
+    section.copy(content: [
+      for (final entry in section.content)
+        if (ids.contains(entry.attrs['id'])) entry,
+    ]),
+  ]);
 }
 
 void _selectExportBlock(
@@ -66,6 +93,8 @@ String _serializeExport(
     );
   } on SemanticEditorUnsupported catch (error) {
     _rejectExport(error.message);
+  } on SemanticCodecUnsupported catch (error) {
+    _rejectExport(error.message);
   }
 }
 
@@ -96,10 +125,8 @@ String _exportSemanticSelection(
       final source = p._sources[block.id];
       final path = p._paths[block.id];
       if (source == null || path == null) _rejectExport('选区缺少语义来源');
-      EditableTextContent fold(EditableTextContent content) => spinInlineMarks(
-        content, caret: -1, guardInclusive: false,
-        maxPasses: content.length + 1,
-      ).content;
+      EditableTextContent fold(EditableTextContent content) =>
+          foldInlineMarksForExport(content).content;
       final prefix = fold(live.content.slice(0, start));
       final piece = fold(live.content.slice(start, end));
       final suffix = fold(live.content.slice(end, live.content.length));
@@ -168,4 +195,180 @@ String _exportSemanticDocument(
     );
   }
   return _serializeExport(p, selected);
+}
+
+/// 按 [EditorObjectTarget] 从原语义树路径/索引直接取材序列化（P0-07）：
+/// 解决网格单图、容器内段落/孤岛、嵌套内层容器、同段重复图、带外链行内图复制/剪切拒编。
+String? _exportSemanticObject(
+  SemanticEditorProjection p,
+  EditorState editor,
+  EditorObjectTarget target,
+) {
+  final object = resolveEditorObject(editor, target);
+  if (object == null) return null;
+
+  final excluded = p._transients.values
+      .map((ids) => _transientPath(p, ids))
+      .toSet();
+
+  SemanticNode? stripTransients(SemanticNode node, String path) {
+    if (excluded.contains(path)) return null;
+    if (node.content.isEmpty) return node;
+    List<SemanticNode>? changed;
+    for (var i = 0; i < node.content.length; i++) {
+      final original = node.content[i];
+      final child = stripTransients(original, '$path/$i');
+      if (!identical(child, original)) {
+        changed ??= node.content.sublist(0, i);
+      }
+      if (changed != null && child != null) {
+        changed.add(child);
+      }
+    }
+    if (changed == null) return node;
+    if (changed.isEmpty &&
+        node.type != 'paragraph' &&
+        node.type != 'heading' &&
+        node.type != 'doc') {
+      return null;
+    }
+    return node.copy(content: changed);
+  }
+
+  String? serializeDoc(List<SemanticNode> content) {
+    if (content.isEmpty) return '';
+    try {
+      return const SemanticDocumentCodec().serialize(
+        SemanticNode('doc', content: content),
+      );
+    } on SemanticEditorUnsupported {
+      return null;
+    } on SemanticCodecUnsupported {
+      return null;
+    } on EditorDocumentRejection {
+      return null;
+    }
+  }
+
+  Map<String, SemanticNode> indexTree() {
+    final map = <String, SemanticNode>{};
+    void visit(SemanticNode n, String path) {
+      map[path] = n;
+      for (var i = 0; i < n.content.length; i++) {
+        visit(n.content[i], '$path/$i');
+      }
+    }
+
+    visit(p.source, '');
+    return map;
+  }
+
+  switch (target) {
+    case EditorGridImageTarget(:final index):
+      final source = p._sources[target.blockId];
+      final path = p._paths[target.blockId];
+      if (source == null || path == null || excluded.contains(path)) {
+        return null;
+      }
+      final images = <SemanticNode>[];
+      void collectImages(SemanticNode n) {
+        if (n.type == 'image') images.add(n);
+        for (final child in n.content) {
+          collectImages(child);
+        }
+      }
+
+      collectImages(source);
+      if (index < 0 || index >= images.length) return null;
+      return serializeDoc([
+        SemanticNode('paragraph', content: [images[index]]),
+      ]);
+
+    case EditorImageTarget(:final offset):
+      final source = p._sources[target.blockId];
+      final path = p._paths[target.blockId];
+      if (source == null || path == null || excluded.contains(path)) {
+        return null;
+      }
+      final folded = editor
+          .toFoldedPosition(
+            EditorPosition(blockId: target.blockId, offset: offset),
+          )
+          .offset;
+      final projectedBlock = p._blocks
+          .whereType<TextBlock>()
+          .where((b) => b.id == target.blockId)
+          .firstOrNull;
+      if (projectedBlock == null ||
+          folded < 0 ||
+          folded >= projectedBlock.content.length) {
+        return null;
+      }
+      final sliced = _sliceSemanticInline(source, folded, folded + 1);
+      if (sliced.isEmpty) return null;
+      return serializeDoc([SemanticNode('paragraph', content: sliced)]);
+
+    case EditorBlockTarget():
+      final source = p._sources[target.blockId];
+      final path = p._paths[target.blockId];
+      if (source == null || path == null || excluded.contains(path)) {
+        if (object.block is TextBlock &&
+            (object.block as TextBlock).content.length == 0) {
+          return '';
+        }
+        return null;
+      }
+      final cleaned = stripTransients(source, path);
+      if (cleaned == null) return null;
+      if (object.block is TextBlock && (object.block as TextBlock).isListItem) {
+        final nodes = indexTree();
+        final itemPath = path.substring(0, path.lastIndexOf('/'));
+        final listPath = itemPath.contains('/')
+            ? itemPath.substring(0, itemPath.lastIndexOf('/'))
+            : '';
+        final itemNode = nodes[itemPath];
+        final listNode = nodes[listPath];
+        if (itemNode?.type == 'list_item' &&
+            (listNode?.type == 'ordered_list' ||
+                listNode?.type == 'bullet_list')) {
+          return serializeDoc([
+            listNode!.copy(
+              content: [
+                itemNode!.copy(content: [cleaned]),
+              ],
+            ),
+          ]);
+        }
+      }
+      return serializeDoc([cleaned]);
+
+    case EditorContainerTarget():
+      final depth = object.frameDepth;
+      if (depth == null) return null;
+      final path = p._paths[object.block.id];
+      if (path == null) return null;
+      final nodes = indexTree();
+      final containerPaths = <String>[];
+      var parent = path.substring(0, path.lastIndexOf('/'));
+      while (parent.isNotEmpty) {
+        final type = nodes[parent]?.type;
+        if (type != null &&
+            !{
+              'list_item',
+              'bullet_list',
+              'ordered_list',
+              'wrap',
+            }.contains(type)) {
+          containerPaths.insert(0, parent);
+        }
+        parent = parent.substring(0, parent.lastIndexOf('/'));
+      }
+      if (depth < 0 || depth >= containerPaths.length) return null;
+      final containerPath = containerPaths[depth];
+      final containerNode = nodes[containerPath];
+      if (containerNode == null) return null;
+      final cleaned = stripTransients(containerNode, containerPath);
+      if (cleaned == null) return null;
+      return serializeDoc([cleaned]);
+  }
 }

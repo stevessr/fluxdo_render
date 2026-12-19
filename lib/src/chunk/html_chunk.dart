@@ -27,15 +27,20 @@ class HtmlChunk {
   /// 本 chunk 的末块是否「接续下一片」(对称于 [joinsPrevious])。
   final bool joinsNext;
 
+  /// 长帖中同一张表共享原文。分段只记录展示的行区间，含表头，右端不包含。
+  final ({int start, int end, int total})? tableRows;
+
   const HtmlChunk({
     required this.html,
     required this.type,
     required this.index,
     this.joinsPrevious = false,
     this.joinsNext = false,
+    this.tableRows,
   });
 
   HtmlChunk copyWith({
+    int? index,
     String? html,
     bool? joinsPrevious,
     bool? joinsNext,
@@ -43,7 +48,8 @@ class HtmlChunk {
       HtmlChunk(
         html: html ?? this.html,
         type: type,
-        index: index,
+        index: index ?? this.index,
+        tableRows: tableRows,
         joinsPrevious: joinsPrevious ?? this.joinsPrevious,
         joinsNext: joinsNext ?? this.joinsNext,
       );

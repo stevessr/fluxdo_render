@@ -166,8 +166,8 @@ abstract final class TocExtractor {
             buf.write(count);
           case MathInlineRun(:final latex):
             buf.write(latex);
-          case EmojiRun() || ImageRun():
-            break; // 图片/emoji 在 DOM textContent 里同样不占文本
+          case EmojiRun() || ImageRun() || ChecklistRun():
+            break; // 空标签在 DOM textContent 里不占文本
         }
       }
     }

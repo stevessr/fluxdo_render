@@ -16,6 +16,7 @@ import 'package:html/parser.dart' as html_parser;
 import 'dart:ui' show TextAlign, Color;
 
 import '../node/node.dart';
+import '../node/toc_extractor.dart';
 
 class ParagraphParser {
   ParagraphParser();
@@ -97,8 +98,9 @@ class ParagraphParser {
     _footnotes = _collectFootnoteContents(fragment);
     // 分 chunk 时正文与脚注区不在同一 html,额外扫整帖脚注区补全映射。
     if (footnotesHtml != null && footnotesHtml.isNotEmpty) {
-      final extra =
-          _collectFootnoteContents(html_parser.parseFragment(footnotesHtml));
+      final extra = _collectFootnoteContents(
+        html_parser.parseFragment(footnotesHtml),
+      );
       for (final e in extra.entries) {
         _footnotes.putIfAbsent(e.key, () => e.value);
       }
@@ -189,15 +191,56 @@ class ParagraphParser {
       }
       _normalizeWhitespace(inlines);
       if (inlines.isEmpty) continue;
-      out.add(FootnoteEntry(
-        id: id,
-        number: number.toString(),
-        inlines: List.unmodifiable(inlines),
-      ));
+      out.add(
+        FootnoteEntry(
+          id: id,
+          number: number.toString(),
+          inlines: List.unmodifiable(inlines),
+        ),
+      );
     }
     return out;
   }
 
+
+  /// 静态日历的日期由原有行内解析器提供。把日程放回所属日历，
+  /// 其余内容继续走普通块渲染，避免重复显示已提取的时间标签。
+  (List<CalendarRow>, List<BlockNode>) _extractCalendarRows(
+    List<BlockNode> content,
+    String Function() nextId,
+  ) {
+    final rows = <CalendarRow>[];
+    final remainder = <BlockNode>[];
+    for (final block in content) {
+      if (block is! ParagraphNode || !block.inlines.any((run) => run is LocalDateRun)) {
+        remainder.add(block);
+        continue;
+      }
+      // 仅提取有日期的行，说明文字、链接和无法识别的内容仍在正文展示。
+      var line = <InlineNode>[];
+      void finishLine() {
+        final dates = line.whereType<LocalDateRun>().toList();
+        if (dates.isEmpty || dates.length > 2 || line.any((run) => run is ImageRun)) {
+          if (line.isNotEmpty) remainder.add(ParagraphNode(id: nextId(), inlines: line));
+        } else {
+          final label = TocExtractor.plainTextOfInlines(
+            line.where((run) => run is! LocalDateRun).toList(),
+          ).replaceFirst(RegExp(r'\s*→\s*$'), '').trim();
+          rows.add((title: label, start: dates.first, end: dates.elementAtOrNull(1)));
+        }
+        line = [];
+      }
+      for (final run in block.inlines) {
+        if (run is LineBreakRun) {
+          finishLine();
+        } else {
+          line.add(run);
+        }
+      }
+      finishLine();
+    }
+    return (rows, remainder);
+  }
 
   /// 顶层 parse 调它处理 fragment.nodes;blockquote 递归调它处理 inner。
   ///
@@ -230,6 +273,53 @@ class ParagraphParser {
       switch (node) {
         case dom.Element():
           final tag = node.localName?.toLowerCase() ?? '';
+          if (tag == 'div') {
+            final kind = node.classes.contains('group-timezones')
+                ? PluginBlockKind.timezones
+                : node.classes.contains('calendar') && node.attributes.containsKey('data-calendar-type')
+                ? PluginBlockKind.calendar
+                : node.classes.contains('discourse-post-event')
+                ? PluginBlockKind.event
+                : null;
+            if (kind != null) {
+              flushInlines();
+              final attributes = <String, String>{};
+              for (final entry in node.attributes.entries) {
+                final key = entry.key.toString();
+                if (!key.startsWith('data-') || entry.value == 'undefined') continue;
+                final name = key.substring(5).replaceFirst(RegExp('^calendar-'), '')
+                    .replaceAllMapped(RegExp(r'-([a-z])'), (m) => m[1]!.toUpperCase());
+                attributes[name] = entry.value;
+              }
+              final id = nextId();
+              final content = _parseBlocks(node.nodes, nextId, nextImageIndex, depth: depth + 1);
+              final (rows, remainder) = kind == PluginBlockKind.calendar && attributes['type'] == 'static'
+                  ? _extractCalendarRows(content, nextId)
+                  : (const <CalendarRow>[], content);
+              out.add(PluginBlockNode(
+                id: id,
+                kind: kind,
+                attributes: Map.unmodifiable(attributes),
+                calendarRows: List.unmodifiable(rows),
+              ));
+              out.addAll(remainder);
+              continue;
+            }
+          }
+          if (tag == 'div' &&
+              node.classes.contains('graphviz') &&
+              node.classes.contains('is-loading')) {
+            flushInlines();
+            out.add(
+              CodeBlockNode(
+                id: nextId(),
+                code: node.text.trim(),
+                language: 'dot',
+                graphvizEngine: node.attributes['data-engine'] ?? 'dot',
+              ),
+            );
+            continue;
+          }
           // 顶层裸 <br>:Discourse cooked 经常在 block 之间塞 <br> 作为
           // markdown 段间格式残留(浏览器里因为 block 之间已有 margin 而
           // 几乎不可见),不能让它单起一行 ParagraphNode 占额外高度。
@@ -392,22 +482,26 @@ class ParagraphParser {
                   _collectInlineFromAnyNode(child, inlines, nextImageIndex);
                 }
                 _normalizeWhitespace(inlines);
-                out.add(HeadingNode(
-                  id: nextId(),
-                  level: level,
-                  inlines: List.unmodifiable(inlines),
-                  textAlign: _readTextAlign(node),
-                  anchorName: anchorName,
-                ));
+                out.add(
+                  HeadingNode(
+                    id: nextId(),
+                    level: level,
+                    inlines: List.unmodifiable(inlines),
+                    textAlign: _readTextAlign(node),
+                    anchorName: anchorName,
+                  ),
+                );
               case 'ol' when node.classes.contains('footnotes-list'):
                 // 客户端 cook 的脚注区形态:裸 <ol class="footnotes-list">
                 // (服务端才包 <section class="footnotes">)。必须先于
                 // 通用 ul/ol case,否则走普通列表 → 序列化吐
                 // `1. 正文 [↩︎](#fnref1)` 垃圾。
-                out.add(FootnotesSectionNode(
-                  id: nextId(),
-                  entries: _parseFootnoteEntries(node, nextImageIndex),
-                ));
+                out.add(
+                  FootnotesSectionNode(
+                    id: nextId(),
+                    entries: _parseFootnoteEntries(node, nextImageIndex),
+                  ),
+                );
               case 'ul' || 'ol':
                 out.add(_parseList(
                   node,
@@ -509,10 +603,12 @@ class ParagraphParser {
               case 'section' when node.classes.contains('footnotes'):
                 // 保留脚注数据供编辑和截图；阅读时由 node_factory 决定隐藏。
                 // 上标弹层独立使用 FootnoteRefRun.contentHtml。
-                out.add(FootnotesSectionNode(
-                  id: nextId(),
-                  entries: _parseFootnoteEntries(node, nextImageIndex),
-                ));
+                out.add(
+                  FootnotesSectionNode(
+                    id: nextId(),
+                    entries: _parseFootnoteEntries(node, nextImageIndex),
+                  ),
+                );
               case 'iframe':
                 // 嵌入 iframe — 子包不渲染 webview,只产 IframeNode 让主项目
                 // 通过 iframeBuilder 注入真实 widget,fallback 显示占位卡。
@@ -1010,8 +1106,9 @@ class ParagraphParser {
       full: full,
       sourceMissing: asideEl.classes.contains('quote-post-not-found'),
       excerptText: blockquoteEl?.text.trim() ?? '',
-      displayName:
-          (displayName == null || displayName.isEmpty) ? null : displayName,
+      displayName: (displayName == null || displayName.isEmpty)
+          ? null
+          : displayName,
       oneboxUrl: asideEl.attributes['data-fluxdo-onebox-url'],
     );
   }
@@ -2436,8 +2533,11 @@ class ParagraphParser {
         out.add(StyledRun(
             kind: InlineStyleKind.mark,
             children: List.unmodifiable(children)));
-      case 'kbd' || 'samp' || 'tt':
-        // fwfh 默认这几个仅等宽字体(非带框按键),对齐之。
+      case 'kbd':
+        out.add(StyledRun(
+            kind: InlineStyleKind.kbd,
+            children: List.unmodifiable(children)));
+      case 'samp' || 'tt':
         out.add(StyledRun(
             kind: InlineStyleKind.monospace,
             children: List.unmodifiable(children)));
@@ -2453,11 +2553,13 @@ class ParagraphParser {
           // fnId 从 href "#fn:abc" 提取
           final fnId = href.startsWith('#') ? href.substring(1) : '';
           if (number.isNotEmpty && fnId.isNotEmpty) {
-            out.add(FootnoteRefRun(
-              number: number,
-              fnId: fnId,
-              contentHtml: _footnotes[fnId],
-            ));
+            out.add(
+              FootnoteRefRun(
+                number: number,
+                fnId: fnId,
+                contentHtml: _footnotes[fnId],
+              ),
+            );
             return;
           }
           // 解析失败 → 降级走上标样式
@@ -2625,13 +2727,13 @@ class ParagraphParser {
         if (el.classes.contains('button-wrapper')) {
           return;
         }
-        // span.chcklst-box:checklist 复选框(cook 产物,靠 class 表达
-        //勾选态,无文本)。序列化写回 `[x]`/`[ ]`,渲染层暂当纯文本
-        // 方框(编辑场景保真优先;阅读端 fixture 无此形态)。
-        if (el.classes.any((c) => c == 'chcklst-box')) {
-          out.add(TextRun(el.classes.contains('checked')
-              ? (el.classes.contains('permanent') ? '[X]' : '[x]')
-              : '[ ]'));
+        // 任务状态由 class 表达，服务端和本地预览生成的 span 都没有文字。
+        if (el.classes.contains('chcklst-box')) {
+          final permanent = el.classes.contains('permanent');
+          out.add(ChecklistRun(
+            checked: permanent || el.classes.contains('checked'),
+            permanent: permanent,
+          ));
           return;
         }
         // span.spoiler / span.spoiled → SpoilerRun
@@ -2653,7 +2755,8 @@ class ParagraphParser {
               children: List.unmodifiable(children)));
           return;
         }
-        if (el.classes.contains('bbcode-s')) {
+        if (el.classes.contains('bbcode-s') ||
+            el.classes.contains('chcklst-stroked')) {
           out.add(StyledRun(
               kind: InlineStyleKind.lineThrough,
               children: List.unmodifiable(children)));
@@ -2695,6 +2798,7 @@ class ParagraphParser {
             format: attrs['data-format']?.trim(),
             displayedTimezone: attrs['data-displayed-timezone']?.trim(),
             countdown: attrs.containsKey('data-countdown'),
+            recurring: attrs['data-recurring']?.trim(),
             range: attrs['data-range']?.trim(),
             fallbackText: el.text.trim(),
           ));

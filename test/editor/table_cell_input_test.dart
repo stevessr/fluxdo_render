@@ -43,7 +43,8 @@ void main() {
         // 光标闪烁常驻帧,不能 pumpAndSettle
         await tester.pump();
         await tester.pump();
-        await tester.tap(find.textContaining('正文', findRichText: true));
+        final body = tester.getRect(find.textContaining('正文', findRichText: true));
+        await tester.tapAt(Offset(body.left + 8, body.center.dy));
         await tester.pump();
         await tester.pump();
         final bodySelection = state.selection;

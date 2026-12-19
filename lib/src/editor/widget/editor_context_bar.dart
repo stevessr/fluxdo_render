@@ -32,7 +32,7 @@ class EditorContextBar {
 
   bool get isShowing => _entry != null;
 
-  /// 在 [selectionBounds](全局)上方显示。重复调用 = 刷新。
+  /// 在 [selectionBounds](全局)上方显示。重复调用复用现有 OverlayEntry。
   void show({
     required Rect selectionBounds,
     required List<ContextMenuButtonItem> items,
@@ -40,8 +40,9 @@ class EditorContextBar {
     _anchorGlobal = selectionBounds;
     _items = items;
     _yComp = 0;
-    if (_entry != null) {
-      _entry!.markNeedsBuild();
+    final existing = _entry;
+    if (existing != null) {
+      existing.markNeedsBuild();
       return;
     }
     final overlay = Overlay.maybeOf(context);
@@ -52,23 +53,30 @@ class EditorContextBar {
 
   /// 滚动跟随([yCompensation] = 本帧 scroll delta,消一帧几何滞后)。
   void reposition({Rect? selectionBounds, double yCompensation = 0}) {
-    if (_entry == null) return;
+    final entry = _entry;
+    if (entry == null) return;
     if (selectionBounds != null) _anchorGlobal = selectionBounds;
     _yComp = yCompensation;
-    _entry!.markNeedsBuild();
+    entry.markNeedsBuild();
   }
 
   void hide() {
-    _entry?.remove();
+    final entry = _entry;
     _entry = null;
+    if (entry != null) {
+      entry.remove();
+      entry.dispose();
+    }
   }
 
   Widget _build(BuildContext ctx) {
     final anchor = _anchorGlobal;
     if (anchor == null || _items.isEmpty) return const SizedBox.shrink();
     final overlayBox =
-        Overlay.maybeOf(context)?.context.findRenderObject() as RenderBox?;
-    if (overlayBox == null) return const SizedBox.shrink();
+        Overlay.maybeOf(ctx)?.context.findRenderObject() as RenderBox?;
+    if (overlayBox == null || !overlayBox.attached) {
+      return const SizedBox.shrink();
+    }
 
     final tl = overlayBox.globalToLocal(anchor.topLeft);
     final selRect = Rect.fromLTWH(
@@ -81,9 +89,12 @@ class EditorContextBar {
     final mq = MediaQuery.maybeOf(ctx);
     final screenH = mq?.size.height ?? overlayBox.size.height;
     final minTop = (mq?.viewPadding.top ?? 0) + kToolbarHeight;
-    // 键盘上方安全底
-    final safeBottom =
-        screenH - (mq?.viewInsets.bottom ?? 0) - (mq?.viewPadding.bottom ?? 0);
+    // 软键盘弹出时 viewInsets.bottom 已覆盖底部安全区，取较大值消除双重扣减。
+    final bottomObstruction = math.max(
+      mq?.viewInsets.bottom ?? 0.0,
+      mq?.viewPadding.bottom ?? 0.0,
+    );
+    final safeBottom = screenH - bottomObstruction;
 
     // AdaptiveTextSelectionToolbar 按 anchors 自定位(primary 上方优先,
     // 放不下翻 secondary 下方);锚点竖直 clamp 进安全区。

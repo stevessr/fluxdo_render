@@ -97,7 +97,7 @@ void main() {
       expect(kindOf('<small>s</small>'), InlineStyleKind.small);
       expect(kindOf('<big>b</big>'), InlineStyleKind.big);
       expect(kindOf('<mark>m</mark>'), InlineStyleKind.mark);
-      expect(kindOf('<kbd>K</kbd>'), InlineStyleKind.monospace);
+      expect(kindOf('<kbd>K</kbd>'), InlineStyleKind.kbd);
       expect(kindOf('<samp>s</samp>'), InlineStyleKind.monospace);
       expect(kindOf('<u>u</u>'), InlineStyleKind.underline);
     });

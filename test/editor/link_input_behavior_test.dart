@@ -9,6 +9,8 @@ void main() {
   for (final mode in EditorMode.values) {
     for (final raw in [
       'https://github.com ',
+      'https://github.com',
+      '`https://github.com ',
       '[GitHub](https://github.com)',
       '[https://github.com](https://github.com)',
     ]) {
@@ -32,8 +34,15 @@ void main() {
             content.text,
             raw.startsWith('[GitHub]') ? 'GitHub' : 'https://github.com',
           );
+        } else if (raw == 'https://github.com ') {
+          expect(links, hasLength(1), reason: '敲空格边界触发实时 Auto-Linkify');
+          expect(links.single.attr, 'https://github.com');
+          expect(links.single.isAutoLink, isTrue);
+          expect(links.single.start, 0);
+          expect(links.single.end, 18);
+          expect(content.text, raw);
         } else {
-          expect(links, isEmpty, reason: '裸 URL 手打自动识别并非既有输入规则');
+          expect(links, isEmpty, reason: '未敲边界符或带前导反引号不触发自动链接');
           expect(content.text, raw);
         }
       });

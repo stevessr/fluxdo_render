@@ -1,4 +1,4 @@
-/// 行内代码背景自绘 —— 在 InlineSpanText 的文字**下层**画圆角灰底,跨行时按行
+/// 在文字下层绘制行内代码、提及和按键背景。行内代码和按键跨行时按行
 /// 合并成连续 RSuperellipse(首行圆左角、末行圆右角)。
 ///
 /// 对齐 legacy 装饰架构(`CombinedDecoratorOverlay` + `InlineCodePainter` +
@@ -32,6 +32,8 @@ class InlineCodeBackgroundPainter extends CustomPainter {
     required this.projectionGetter,
     required this.color,
     required this.mentionColor,
+    required this.keycapBorder,
+    required this.keycapRadius,
   });
 
   /// 取本块 child 子树里的 RenderParagraph(虚拟化安全,实时找)。
@@ -46,6 +48,9 @@ class InlineCodeBackgroundPainter extends CustomPainter {
   /// TextSpan 版 mention 的药丸底色(`colorScheme.surfaceContainerHigh`,
   /// 对齐 WidgetSpan 版 Container 的装饰)。
   final Color mentionColor;
+
+  final Color keycapBorder;
+  final Radius keycapRadius;
 
   // 与 legacy InlineCodePainter 完全一致:hPadding 3.5 / vPadding 1.5(对称)/
   // radius 3。不要私自加大 —— 之前顶部加到 3.0,出血伸进上一行文字底下,
@@ -71,22 +76,14 @@ class InlineCodeBackgroundPainter extends CustomPainter {
   RenderParagraph? _cacheParagraph;
   RenderTextProjection? _cacheProjection;
   Size? _cacheSize;
-  List<RSuperellipse>? _cacheRRects;
-  List<RSuperellipse>? _cacheMentionRRects;
+  final _codeRects = <RSuperellipse>[];
+  final _mentionRects = <RSuperellipse>[];
+  final _keycaps = <({RSuperellipse edge, RSuperellipse face})>[];
 
   @override
   void paint(Canvas canvas, Size size) {
     final projection = projectionGetter();
-    // 快路径:无 inline code / span mention 区间 → 不取 paragraph,零成本。
-    var hasCode = false;
-    var hasMention = false;
-    for (final e in projection.entries) {
-      if (e.renderLen == 0) continue;
-      if (e.kind == ProjectionKind.inlineCode) hasCode = true;
-      if (e.kind == ProjectionKind.mentionText) hasMention = true;
-      if (hasCode && hasMention) break;
-    }
-    if (!hasCode && !hasMention) return;
+    if (!projection.hasInlineBackground) return;
     final paragraph = paragraphGetter();
     if (paragraph == null) return;
 
@@ -103,27 +100,68 @@ class InlineCodeBackgroundPainter extends CustomPainter {
       ..style = PaintingStyle.fill
       ..color = mentionColor;
 
-    // 缓存命中:同段落实例 + 同投影表 + 布局尺寸未变 → 矩形必同,直接画。
-    // (相同 span 在相同宽度下换行确定,relayout 而几何变了必伴随尺寸或
-    //  投影/段落身份变化。)
-    final cached = _cacheRRects;
-    final cachedMention = _cacheMentionRRects;
-    if (cached != null &&
-        cachedMention != null &&
-        identical(_cacheParagraph, paragraph) &&
-        identical(_cacheProjection, projection) &&
-        _cacheSize == paragraph.size) {
-      for (final rrect in cachedMention) {
-        canvas.drawRSuperellipse(rrect, mentionPaint);
+    if (!identical(_cacheParagraph, paragraph) ||
+        !identical(_cacheProjection, projection) ||
+        _cacheSize != paragraph.size) {
+      _measure(paragraph, projection);
+      _cacheParagraph = paragraph;
+      _cacheProjection = projection;
+      _cacheSize = paragraph.size;
+    }
+    if (_keycaps.isNotEmpty) {
+      final borderPaint = Paint()..color = keycapBorder;
+      for (final key in _keycaps) {
+        canvas.drawRSuperellipse(key.edge, borderPaint);
+        canvas.drawRSuperellipse(key.face, mentionPaint);
       }
-      for (final rrect in cached) {
-        canvas.drawRSuperellipse(rrect, paint);
+    }
+    for (final rect in _mentionRects) {
+      canvas.drawRSuperellipse(rect, mentionPaint);
+    }
+    for (final rect in _codeRects) {
+      canvas.drawRSuperellipse(rect, paint);
+    }
+  }
+
+  void _measure(RenderParagraph paragraph, RenderTextProjection projection) {
+    _codeRects.clear();
+    _mentionRects.clear();
+    _keycaps.clear();
+    for (final range in projection.keycaps.reversed) {
+      final boxes = paragraph.getBoxesForSelection(
+        TextSelection(baseOffset: range.start, extentOffset: range.end),
+      );
+      // 整键移到下一行时，前面的零宽断点可能单独留在上一行。
+      final rows = mergeSelectionBoxesByLine(boxes)
+        ..removeWhere((r) => r.isEmpty);
+      for (var i = 0; i < rows.length; i++) {
+        final row = rows[i];
+        final first = i == 0;
+        final last = i == rows.length - 1;
+        // 只有整个按键的首尾有留白。折行处让键面延伸到行边，避免竖边压住字。
+        final padding = (row.height * 0.18).clamp(1.5, 3.0);
+        final edge = Rect.fromLTRB(
+          row.left + (first ? 1.5 : -_hPad),
+          row.top - padding,
+          row.right + (last ? -1.5 : _hPad),
+          row.bottom + padding + 0.5,
+        );
+        final face = EdgeInsets.fromLTRB(
+          first ? 1 : 0,
+          1,
+          last ? 1 : 0,
+          2,
+        ).deflateRect(edge);
+        if (face.isEmpty) continue;
+        final left = first ? keycapRadius : Radius.zero;
+        final right = last ? keycapRadius : Radius.zero;
+        _keycaps.add((
+          edge: _rowShape(edge, left, right),
+          face: _rowShape(face, left * 0.75, right * 0.75),
+        ));
       }
-      return;
     }
 
-    final rrects = <RSuperellipse>[];
-    final mentionRRects = <RSuperellipse>[];
     final entries = projection.entries;
     for (var idx = 0; idx < entries.length; idx++) {
       final e = entries[idx];
@@ -178,27 +216,19 @@ class InlineCodeBackgroundPainter extends CustomPainter {
         // 首行圆左角、末行圆右角(单行 = 四角全圆);中间行直角 → 跨行连成一条。
         final lr = isFirst ? Radius.circular(radius) : Radius.zero;
         final rr = isLast ? Radius.circular(radius) : Radius.zero;
-        (isCode ? rrects : mentionRRects).add(RSuperellipse.fromRectAndCorners(
-          merged,
-          topLeft: lr,
-          bottomLeft: lr,
-          topRight: rr,
-          bottomRight: rr,
-        ));
+        (isCode ? _codeRects : _mentionRects).add(_rowShape(merged, lr, rr));
       }
     }
-    for (final rrect in mentionRRects) {
-      canvas.drawRSuperellipse(rrect, mentionPaint);
-    }
-    for (final rrect in rrects) {
-      canvas.drawRSuperellipse(rrect, paint);
-    }
-    _cacheParagraph = paragraph;
-    _cacheProjection = projection;
-    _cacheSize = paragraph.size;
-    _cacheRRects = rrects;
-    _cacheMentionRRects = mentionRRects;
   }
+
+  static RSuperellipse _rowShape(Rect rect, Radius left, Radius right) =>
+      RSuperellipse.fromRectAndCorners(
+        rect,
+        topLeft: left,
+        bottomLeft: left,
+        topRight: right,
+        bottomRight: right,
+      );
 
   /// 条目渲染区间的实测总宽(codePad 是单个 NBSP,恒单 box)。
   double _entryWidth(RenderParagraph paragraph, ProjectionEntry e) {
@@ -215,6 +245,9 @@ class InlineCodeBackgroundPainter extends CustomPainter {
   @override
   bool shouldRepaint(InlineCodeBackgroundPainter old) =>
       old.color != color ||
+      old.mentionColor != mentionColor ||
+      old.keycapBorder != keycapBorder ||
+      old.keycapRadius != keycapRadius ||
       old.projectionGetter != projectionGetter ||
       old.paragraphGetter != paragraphGetter;
 }

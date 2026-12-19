@@ -38,10 +38,12 @@ class SelectionToolbar {
     this.onProcessTextDone,
     this.onDecrypt,
     this.decryptTextDetector,
+    this.tableFullscreenActionResolver,
     this.tapRegionGroupId,
     this.copyQuoteLabel = '复制引用',
     this.quoteLabel = '引用',
     this.decryptLabel = '解密',
+    this.tableFullscreenLabel = '全屏表格',
   });
 
   final BuildContext context;
@@ -69,12 +71,16 @@ class SelectionToolbar {
   /// 密文特征判定(主项目注入,与主项目 crypto 嗅探逻辑同源)。
   final DecryptTextDetector? decryptTextDetector;
 
+  /// 解析当前选区命中的表格全屏打开动作；选区未命中表格或未注入全屏回调时返回 null。
+  final VoidCallback? Function()? tableFullscreenActionResolver;
+
   /// 与内容层同一 TapRegion groupId —— 点 toolbar 不触发内容的 onTapOutside。
   final Object? tapRegionGroupId;
 
   final String copyQuoteLabel;
   final String quoteLabel;
   final String decryptLabel;
+  final String tableFullscreenLabel;
 
   final ContextMenuController _menu = ContextMenuController();
 
@@ -212,8 +218,9 @@ class SelectionToolbar {
     );
   }
 
-  /// 按钮集:copy → selectAll(SDK 顺序)→ 复制引用/引用 → ProcessText。
+  /// 按钮集:copy → selectAll(SDK 顺序)→ 全屏表格(命中表格时) → 解密 → 复制引用/引用 → ProcessText。
   List<ContextMenuButtonItem> _buttonItems(SelectionData data) {
+    final openTableFullscreen = tableFullscreenActionResolver?.call();
     return [
       // 复制/全选用 type,label 由 AdaptiveTextSelectionToolbar 按平台本地化。
       ContextMenuButtonItem(
@@ -228,6 +235,14 @@ class SelectionToolbar {
           type: ContextMenuButtonType.selectAll,
           // 不在此 hide:上层按平台决定保持重定位(移动端)或收起(桌面)。
           onPressed: onSelectAll,
+        ),
+      if (openTableFullscreen != null)
+        ContextMenuButtonItem(
+          label: tableFullscreenLabel,
+          onPressed: () {
+            hide();
+            openTableFullscreen();
+          },
         ),
       if (_showDecrypt(data))
         ContextMenuButtonItem(

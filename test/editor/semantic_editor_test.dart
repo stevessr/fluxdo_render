@@ -134,11 +134,17 @@ void main() {
     addTearDown(session.dispose);
     session.editor.mode = EditorMode.ir;
     final id = session.editor.blocks.first.id;
+    final revBefore = session.editor.docRevision;
     session.editor.updateSelection(
       EditorSelection.collapsed(EditorPosition(blockId: id, offset: 1)),
     );
     expect(session.tree.toJson(), source.toJson());
-    final literal = (session.editor.blocks.first as TextBlock).content.text;
+    expect((session.editor.blocks.first as TextBlock).content.text, '链接');
+    expect(session.editor.docRevision, revBefore);
+    final literal = session.editor
+        .displayBlockFor(session.editor.blocks.first as TextBlock)
+        .content
+        .text;
     expect(literal, contains('[链接]'));
     final offset = literal.indexOf('链') + 1;
     session.editor.imeReplace(id, offset, offset, '新', caretOffset: offset + 1);

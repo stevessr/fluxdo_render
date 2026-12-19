@@ -11,12 +11,21 @@ void main() {
       final dto = Map<String, dynamic>.from(entry.value as Map);
       final document = parseSemanticFixture(dto);
       final back = serializeSemanticFixture(document);
-      final cooked = await Process.run('node', ['-e', r"""
+      final cooked = await Process.run(
+        'node',
+        [
+          '-e',
+          r"""
 const fs = require('fs');
 eval(fs.readFileSync('../../assets/cook/discourse-cook.js','utf8'));
 __fluxdoCook.init(JSON.stringify({siteSettings:{enable_markdown_linkify:true,enable_mentions:true,enable_emoji:true,emoji_set:'twitter',poll_enabled:true,poll_maximum_options:30,spoiler_enabled:true,discourse_local_dates_enabled:true,enable_markdown_footnotes:true,discourse_math_enabled:true,discourse_math_enable_asciimath:true,discourse_math_provider:'mathjax'}}));
 process.stdout.write(__fluxdoCook.cook(JSON.parse(process.argv[1])));
-""", jsonEncode(back)]);
+""",
+          jsonEncode(back),
+        ],
+        stdoutEncoding: utf8,
+        stderrEncoding: utf8,
+      );
       expect(cooked.exitCode, 0, reason: '${cooked.stderr}');
       expect(cooked.stdout, dto['cooked'], reason: '完整 cooked 必须守恒');
 

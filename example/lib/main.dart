@@ -417,6 +417,11 @@ void _writeNode(StringBuffer buf, BlockNode node, int indent) {
       buf.writeln('$pad$node');
     case TableNode():
       buf.writeln('$pad$node');
+    case PluginBlockNode():
+      buf.writeln('${pad}PluginBlockNode(${node.kind.name}, ${node.attributes})');
+      for (final row in node.calendarRows) {
+        buf.writeln('$pad  ${row.title} ${row.start.date}');
+      }
     case PolicyNode():
       buf.writeln('$pad$node');
       for (final child in node.children) {
@@ -492,6 +497,8 @@ void _writeInline(StringBuffer buf, InlineNode node, int indent) {
       }
     case FootnoteRefRun():
       buf.writeln('$pad$node');
+    case ChecklistRun():
+      buf.writeln('${pad}ChecklistRun(checked=${node.checked})');
     case LocalDateRun():
       buf.writeln('$pad$node');
     case ClickCountRun():

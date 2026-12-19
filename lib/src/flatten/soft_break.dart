@@ -31,17 +31,17 @@ const String kInlineCodePadChar = ' ';
 
 /// 触发软换行的最小连续可断字符数。低于此长度的 run 原样返回(正常英文词、
 /// 短 token 零变化 → golden/选区不受影响)。30 ≈ 窄屏一行等宽字符数,超过必溢出。
-const int _kRunThreshold = 30;
+const int kSoftBreakThreshold = 30;
 
 /// ASCII 可见字符(0x21..0x7E:字母/数字/标点,不含空格)视为"可断"。空格本身
 /// 是天然换行点、CJK(> 0x7E 的中日韩)有逐字换行点,均不处理。
 bool _isBreakable(int rune) => rune >= 0x21 && rune <= 0x7E;
 
-/// 给 [text] 里连续 ≥ [_kRunThreshold] 的可断字符 run 逐字符后插 U+200B。
+/// 给 [text] 里连续 ≥ [kSoftBreakThreshold] 的可断字符 run 逐字符后插 U+200B。
 /// 其余(短 run、空格、CJK)原样保留。
 String insertSoftBreaks(String text) {
   // 快路径:整体短于阈值不可能有超长 run。
-  if (text.length < _kRunThreshold) return text;
+  if (text.length < kSoftBreakThreshold) return text;
 
   final out = StringBuffer();
   final run = StringBuffer();
@@ -50,7 +50,7 @@ String insertSoftBreaks(String text) {
     if (run.isEmpty) return;
     final s = run.toString();
     run.clear();
-    if (s.length >= _kRunThreshold) {
+    if (s.length >= kSoftBreakThreshold) {
       for (var i = 0; i < s.length; i++) {
         out.write(s[i]);
         if (i != s.length - 1) out.write(kSoftBreakChar);

@@ -20,6 +20,7 @@ import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/scheduler.dart' show Ticker;
 
+import '../widget/render_interaction_state.dart';
 import 'frame_aligned_wakeup.dart';
 
 /// 所有 spoiler 共用的粒子时钟：约 30fps、对齐 vsync，只在该推进时才请求
@@ -89,6 +90,8 @@ class SpoilerClock {
 /// - reveal / reduce-motion 语义与原实现一致。
 mixin SpoilerTickerGate<T extends StatefulWidget>
     on State<T>, SingleTickerProviderStateMixin<T> {
+  static final _revealed = RenderStateSlot<bool>();
+  late final Object _nodeId;
   static const Duration _wakeProbeInterval = Duration(milliseconds: 500);
 
   /// shader 时间源 —— 只更新 value(painter 以其为 repaint
@@ -118,7 +121,10 @@ mixin SpoilerTickerGate<T extends StatefulWidget>
   double _revealDurationMs = 250;
 
   /// initState 里调用。
-  void initSpoilerTicker() {
+  void initSpoilerTicker(Object nodeId) {
+    _nodeId = nodeId;
+    spoilerRevealed = _revealed.read(context, nodeId) ?? false;
+    if (spoilerRevealed) return;
     _revealTicker = createTicker(_onRevealTick);
   }
 
@@ -160,6 +166,7 @@ mixin SpoilerTickerGate<T extends StatefulWidget>
   /// 动画时长按 Telegram 公式由对角线推出,坐标作圆形裁剪圆心。
   void revealSpoiler(Offset localPosition, Size size) {
     if (spoilerRevealed || spoilerRevealing) return;
+    _revealed.write(context, _nodeId, true);
     if (spoilerReduceMotion) {
       setState(() => spoilerRevealed = true);
       syncSpoilerTicker();

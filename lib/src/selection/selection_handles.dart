@@ -26,9 +26,12 @@ class SelectionHandlesController {
   SelectionHandlesController({
     required this.context,
     required this.controller,
+    this.tapRegionGroupId,
+    this.viewportRect,
     this.onDragStart,
     this.onDragMove,
     this.onDragEnd,
+    this.onDragCancel,
   }) : _hit = SelectionHitTester(controller.registry),
        _exporter = SelectionExporter(controller.registry),
        _magnifier = SelectionMagnifier(context);
@@ -36,21 +39,40 @@ class SelectionHandlesController {
   final BuildContext context;
   final SelectionController controller;
 
+  /// 手柄所属的 TapRegion groupId；未传时默认与 [controller] 同组，
+  /// 编辑器场景传入 `EditableText` 以避免按住手柄触发外部失焦。
+  final Object? tapRegionGroupId;
+
+  /// 可选可见视口矩形（全局坐标，含软键盘扣减与滚动容器边界）。
+  /// 提供后，滚出视口的单个手柄将通过 [Offstage] 隐藏并停止命中，
+  /// 正在拖拽中的手柄始终保持可见，避免拖拽断流或覆盖键盘/导航栏。
+  final Rect? Function()? viewportRect;
+
   /// 手柄开始拖动 —— 上层据此隐藏 toolbar(拖动中不挡视线)。
   final VoidCallback? onDragStart;
 
-  /// 拖拽点移动上报(全局坐标,已含「端点锚起步 + 手势 delta 累加」)。
-  /// 上层驱动边缘自动滚用;不接不影响既有行为。
+  /// 拖拽中手指实时全局坐标上报。
+  /// 上层驱动边缘自动滚用(按真实手指位置判边缘,避免被手柄图形偏移与起拖
+  /// touchSlop 吞噬导致贴边触发不了滚屏);不接不影响既有行为。
   final ValueChanged<Offset>? onDragMove;
 
   /// 手柄结束拖动 —— 上层据此按新选区重新定位显示 toolbar。
   final VoidCallback? onDragEnd;
 
+  /// 拖动进行中被 [hide] 或 [dispose] 中断时的轻量取消回调（不弹工具栏、
+  /// 不依赖宿主挂载上下文），供上层幂等清理 `_handleDragging` / 自动滚状态。
+  final VoidCallback? onDragCancel;
+
   final SelectionHitTester _hit;
   final SelectionExporter _exporter;
   final SelectionMagnifier _magnifier;
+  final GlobalKey _startHandleKey = GlobalKey();
+  final GlobalKey _endHandleKey = GlobalKey();
+  bool _startVisible = false;
+  bool _endVisible = false;
 
   OverlayEntry? _entry;
+  bool _disposed = false;
   // 拖动中:被拖的是哪个端(视觉 start / end),拖动期间固定另一端。
   _DragSide? _dragging;
 
@@ -65,6 +87,9 @@ class SelectionHandlesController {
   /// 命中下一行 → extent 永远落在固定端之后,无法向回反选。
   Offset _dragPosition = Offset.zero;
 
+  /// 手指真实全局坐标(驱动边缘自动滚用;与用于文本命中的 [_dragPosition] 分离)。
+  Offset? _pointerGlobal;
+
   /// 被拖端点所在行高。命中点 = _dragPosition 上移半行(行中心),
   /// 对齐 SDK 的 `- Offset(0, lineHeight / 2)` 补偿;跨行时随 extent 刷新。
   double _dragLineHeight = 0;
@@ -77,43 +102,127 @@ class SelectionHandlesController {
   /// 防止把正在拖拽的手柄摘树。
   SelectionEndpoints? _lastBuiltAnchors;
 
-  /// 竖直滞后补偿(本帧 scroll delta)——滚动时 endpointAnchors 几何滞后一帧,
+  /// 竖直滞后补偿(本帧外层 scroll delta)——滚动时 endpointAnchors 几何滞后一帧,
   /// _build 把手柄竖直坐标减去它 → 与内容同帧对齐,消滚动抖动。拖动/显示时归零。
   double _yComp = 0;
 
+  /// 后代内部滚动容器（表格横滚、代码块横/纵滚等）单帧滞后补偿：
+  /// 仅作用于落在 [_scopedScrollable] 子树内的端点，避免误伤容器外的选区端点。
+  ScrollableState? _scopedScrollable;
+  Offset _scopedComp = Offset.zero;
+
+  void _resetCompensations() {
+    _yComp = 0;
+    _scopedScrollable = null;
+    _scopedComp = Offset.zero;
+  }
+
   bool get isShowing => _entry != null;
+  bool get isDragging => _dragging != null;
+
+  /// 全局坐标是否落在当前可见的任一选区手柄热区内。
+  bool containsGlobalPoint(Offset global) {
+    if (!isShowing) return false;
+    return (_startVisible && _boxContains(_startHandleKey, global)) ||
+        (_endVisible && _boxContains(_endHandleKey, global));
+  }
+
+  static bool _boxContains(GlobalKey key, Offset global) {
+    final ro = key.currentContext?.findRenderObject();
+    if (ro is! RenderBox || !ro.attached || !ro.hasSize) return false;
+    final tl = ro.localToGlobal(Offset.zero);
+    if (!tl.dx.isFinite || !tl.dy.isFinite) return false;
+    return (tl & ro.size).contains(global);
+  }
 
   /// 显示手柄(选区存在时)。重复调 = 刷新位置。
   void show() {
+    if (_disposed || !context.mounted) return;
     if (controller.selection == null) return;
-    _yComp = 0;
-    if (_entry != null) {
-      _entry!.markNeedsBuild();
+    _resetCompensations();
+    final existing = _entry;
+    if (existing != null) {
+      existing.markNeedsBuild();
       return;
     }
     final overlay = Overlay.maybeOf(context);
     if (overlay == null) return;
-    _entry = OverlayEntry(builder: _build);
-    overlay.insert(_entry!);
+    final entry = OverlayEntry(builder: _build);
+    _entry = entry;
+    overlay.insert(entry);
   }
 
-  /// 选区变了 / 滚动了 → 刷新手柄位置。[yCompensation] = 本帧 scroll delta
-  /// (滚动跟随时由上层传入,消一帧滞后抖动;选区变化等非滚动场景传 0)。
-  void update({double yCompensation = 0}) {
+  /// 选区变了 / 滚动了 → 刷新手柄位置。
+  /// - [yCompensation]: 本帧外层页面纵滚 delta(消一帧滞后抖动;非滚动传 0)。
+  /// - [scopedScrollable] / [scopedCompensation]: 后代内部滚动容器的滚动 delta,
+  ///   仅对落在该容器内的端点生效。
+  void update({
+    double yCompensation = 0,
+    ScrollableState? scopedScrollable,
+    Offset scopedCompensation = Offset.zero,
+  }) {
+    if (_disposed) return;
     _yComp = yCompensation;
+    _scopedScrollable = scopedScrollable;
+    _scopedComp = scopedCompensation;
     _entry?.markNeedsBuild();
   }
 
+  /// 暂时隐藏手柄与放大镜（保留复用能力）。若此时正在拖动，先清内部拖动状态
+  /// 再触发 [onDragCancel] 让上层幂等复位，避免残留悬空拖动门禁。
   void hide() {
+    final wasDragging = _dragging != null;
     _magnifier.hide();
-    _entry?.remove();
+    final entry = _entry;
     _entry = null;
+    if (entry != null) {
+      entry.remove();
+      entry.dispose();
+    }
     _dragging = null;
     _fixedAnchor = null;
+    _pointerGlobal = null;
+    _dragDocPosition = null;
     _lastBuiltAnchors = null;
+    _resetCompensations();
+    _startVisible = false;
+    _endVisible = false;
+    if (wasDragging) {
+      onDragCancel?.call();
+    }
+  }
+
+  /// 终态销毁手柄与内部放大镜，释放 OverlayEntry 与 ValueNotifier。
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    final wasDragging = _dragging != null;
+    final entry = _entry;
+    _entry = null;
+    if (entry != null) {
+      entry.remove();
+      entry.dispose();
+    }
+    _magnifier.dispose();
+    _dragging = null;
+    _fixedAnchor = null;
+    _pointerGlobal = null;
+    _dragDocPosition = null;
+    _lastBuiltAnchors = null;
+    _resetCompensations();
+    _startVisible = false;
+    _endVisible = false;
+    if (wasDragging) {
+      onDragCancel?.call();
+    }
   }
 
   Widget _build(BuildContext ctx) {
+    if (_disposed || _entry == null || !context.mounted) {
+      _startVisible = false;
+      _endVisible = false;
+      return const SizedBox.shrink();
+    }
     final sel = controller.selection;
     var anchors = (sel == null || sel.isCollapsed)
         ? null
@@ -124,6 +233,8 @@ class SelectionHandlesController {
       // GestureDetector,onPanEnd/onPanCancel 都不会再来 → 拖拽死亡 +
       // 放大镜永久残留(SDK 手柄 overlay 拖动期同样常驻,collapsed 只换类型)。
       if (_dragging == null || _lastBuiltAnchors == null) {
+        _startVisible = false;
+        _endVisible = false;
         return const SizedBox.shrink();
       }
       anchors = _lastBuiltAnchors!;
@@ -134,7 +245,11 @@ class SelectionHandlesController {
     final controls = Theme.of(context).platform == TargetPlatform.iOS
         ? cupertinoTextSelectionControls
         : materialTextSelectionControls;
+    final viewport = viewportRect?.call();
 
+    // 两个手柄始终按固定槽位与 ValueKey(side) 保留在 Stack.children 中，
+    // 滚出视口时仅对单侧置 Offstage，严禁动态增删 children 导致另一手柄
+    // 复用错误的 _HandlePanGestureRecognizer 而拖拽中断/错位。
     return Stack(
       children: [
         _handle(
@@ -143,6 +258,8 @@ class SelectionHandlesController {
           _DragSide.start,
           anchors.start,
           anchors.startLineHeight,
+          blockId: anchors.startBlockId,
+          viewport: viewport,
         ),
         _handle(
           ctx,
@@ -150,6 +267,8 @@ class SelectionHandlesController {
           _DragSide.end,
           anchors.end,
           anchors.endLineHeight,
+          blockId: anchors.endBlockId,
+          viewport: viewport,
         ),
       ],
     );
@@ -160,8 +279,10 @@ class SelectionHandlesController {
     TextSelectionControls controls,
     _DragSide side,
     Offset anchorGlobal,
-    double lineHeight,
-  ) {
+    double lineHeight, {
+    required SelectableBlockId? blockId,
+    required Rect? viewport,
+  }) {
     // start 手柄用 left 类型(把手在文字左下),end 用 right。
     final type = side == _DragSide.start
         ? TextSelectionHandleType.left
@@ -169,50 +290,90 @@ class SelectionHandlesController {
     final handleAnchor = controls.getHandleAnchor(type, lineHeight);
     final size = controls.getHandleSize(lineHeight);
 
+    final interiorComp =
+        (_scopedComp != Offset.zero &&
+            _exporter.isBlockInScrollable(blockId, _scopedScrollable))
+        ? _scopedComp
+        : Offset.zero;
+    final comp = Offset(interiorComp.dx, _yComp + interiorComp.dy);
+    final compensatedGlobal = anchorGlobal - comp;
+
+    final inOuterViewport =
+        viewport == null ||
+        (!viewport.isEmpty &&
+            compensatedGlobal.dy >= viewport.top &&
+            compensatedGlobal.dy <= viewport.bottom &&
+            compensatedGlobal.dx >= viewport.left &&
+            compensatedGlobal.dx <= viewport.right);
+    final interiorClip = _exporter.interiorClipRect(blockId);
+    final inInteriorClip =
+        interiorClip == null ||
+        (!interiorClip.isEmpty &&
+            compensatedGlobal.dx >= interiorClip.left - 1.0 &&
+            compensatedGlobal.dx <= interiorClip.right + 1.0 &&
+            compensatedGlobal.dy >= interiorClip.top - 1.0 &&
+            compensatedGlobal.dy <= interiorClip.bottom + 1.0);
+    final visible = _dragging == side || (inOuterViewport && inInteriorClip);
+    if (side == _DragSide.start) {
+      _startVisible = visible;
+    } else {
+      _endVisible = visible;
+    }
+
     // overlay 局部坐标(overlay 通常铺满屏 → 全局即局部)。
     final overlayBox =
-        Overlay.of(context).context.findRenderObject() as RenderBox?;
+        Overlay.maybeOf(ctx)?.context.findRenderObject() as RenderBox?;
     final local = overlayBox == null
         ? anchorGlobal
         : overlayBox.globalToLocal(anchorGlobal);
 
     // 命中区放大到 ≥44px(手指友好),手柄绘制居中其中。
-    // top 减 _yComp:抵消滚动时几何的一帧滞后 → 手柄与内容同帧对齐(消抖)。
+    // 减 comp:抵消外层/内部滚动时几何的一帧滞后 → 手柄与内容同帧对齐(消抖)。
     const touch = 44.0;
-    final left = local.dx - handleAnchor.dx - (touch - size.width) / 2;
-    final top = local.dy - handleAnchor.dy - (touch - size.height) / 2 - _yComp;
+    final left = local.dx - comp.dx - handleAnchor.dx - (touch - size.width) / 2;
+    final top =
+        local.dy - comp.dy - handleAnchor.dy - (touch - size.height) / 2;
+    final handleKey = side == _DragSide.start ? _startHandleKey : _endHandleKey;
 
     return Positioned(
+      key: ValueKey(side),
       left: left,
       top: top,
       width: touch.clamp(size.width, double.infinity),
       height: touch.clamp(size.height, double.infinity),
-      child: TapRegion(
-        groupId: controller,
-        behavior: HitTestBehavior.translucent,
-        child: RawGestureDetector(
+      child: Offstage(
+        offstage: !visible,
+        child: TapRegion(
+          key: handleKey,
+          groupId: tapRegionGroupId ?? controller,
           behavior: HitTestBehavior.translucent,
-          gestures: {
-            _HandlePanGestureRecognizer:
-                GestureRecognizerFactoryWithHandlers<
-                  _HandlePanGestureRecognizer
-                >(_HandlePanGestureRecognizer.new, (recognizer) {
-                  recognizer.gestureSettings =
-                      MediaQuery.maybeGestureSettingsOf(ctx);
-                  recognizer.onStart = (d) =>
-                      _onDragStart(side, d.globalPosition);
-                  recognizer.onUpdate = (d) => _onDragUpdate(d.delta);
-                  recognizer.onEnd = (_) => _onDragEnd(side);
-                  recognizer.onCancel = () => _onDragEnd(side);
-                }),
-          },
-          child: Center(
-            child: SizedBox(
-              width: size.width,
-              height: size.height,
-              // 由外层接管拖动。手柄图形透传点击，让落在词边缘的下一击能选段。
-              child: IgnorePointer(
-                child: controls.buildHandle(ctx, type, lineHeight, null),
+          child: RawGestureDetector(
+            behavior: HitTestBehavior.translucent,
+            gestures: {
+              _HandlePanGestureRecognizer:
+                  GestureRecognizerFactoryWithHandlers<
+                    _HandlePanGestureRecognizer
+                  >(_HandlePanGestureRecognizer.new, (recognizer) {
+                    recognizer.gestureSettings =
+                        MediaQuery.maybeGestureSettingsOf(ctx);
+                    recognizer.onStart = (d) =>
+                        _onDragStart(side, d.globalPosition);
+                    recognizer.onUpdate = (d) => _onDragUpdate(
+                      d.delta,
+                      pointerGlobal: d.globalPosition,
+                    );
+                    recognizer.onEnd = (_) => _onDragEnd(side);
+                    recognizer.onCancel = () => _onDragEnd(side);
+                  }),
+            },
+            child: Center(
+              child: SizedBox(
+                width: size.width,
+                height: size.height,
+                // 由外层接管拖动。手柄图形透传点击，让落在词边缘的下一击能选段。
+                child: IgnorePointer(
+                  child: controls.buildHandle(ctx, type, lineHeight, null),
+                ),
               ),
             ),
           ),
@@ -222,7 +383,9 @@ class SelectionHandlesController {
   }
 
   void _onDragStart(_DragSide side, Offset global) {
+    if (_disposed || _entry == null || !context.mounted) return;
     _dragging = side;
+    _pointerGlobal = global;
     // 锁定另一端为固定锚点(拖 start → 固定 visualEnd,拖 end → 固定 visualStart),
     // 整个拖动期间不变 → 支持向回选(拖过另一端)时固定端不漂移。
     final sel = controller.selection;
@@ -247,28 +410,33 @@ class SelectionHandlesController {
       _dragPosition = global;
       _dragLineHeight = 0;
     }
-    _yComp = 0; // 拖动不是滚动,无滞后补偿
+    _resetCompensations(); // 拖动不是滚动,无滞后补偿
     HapticFeedback.selectionClick();
     _showMagnifierAtDragPosition();
     onDragStart?.call();
-    onDragMove?.call(_dragPosition);
+    onDragMove?.call(global);
   }
 
   /// 用当前拖拽点重新命中一次。边缘自动滚每帧滚动后调:拖拽点全局
   /// 不动、内容已滚过,被拖端应随之继续走(否则只滚屏不扩选)。
   /// 非拖动中 no-op。
   void reapplyDrag() {
-    if (_dragging == null) return;
+    if (_disposed || _dragging == null) return;
     _onDragUpdate(Offset.zero);
   }
 
-  void _onDragUpdate(Offset delta) {
+  void _onDragUpdate(Offset delta, {Offset? pointerGlobal}) {
     final fixed = _fixedAnchor;
-    if (_dragging == null || fixed == null) return;
+    if (_disposed || _dragging == null || fixed == null || !context.mounted) {
+      return;
+    }
+    if (pointerGlobal != null) {
+      _pointerGlobal = pointerGlobal;
+    }
     // 累加手势 delta(对齐 SDK:dragPosition += details.delta),命中点上移
     // 半行指向**行中心** → 拖到哪行选到哪行,且可越过固定端向回反选。
     _dragPosition += delta;
-    onDragMove?.call(_dragPosition);
+    onDragMove?.call(_pointerGlobal ?? _dragPosition);
     final hitPoint = _dragPosition - Offset(0, _dragLineHeight / 2);
     final pos = _hit.positionAt(hitPoint, selectionBase: fixed);
     if (pos == null) return;
@@ -293,7 +461,7 @@ class SelectionHandlesController {
     // 跨行后行高可能变(标题↔正文),按新 extent 刷新补偿量。
     final caret = _hit.caretRectAt(pos);
     if (caret != null && caret.height > 0) _dragLineHeight = caret.height;
-    _yComp = 0; // 拖动改选区,几何当前,无需补偿
+    _resetCompensations(); // 拖动改选区,几何当前,无需补偿
     _showMagnifierAtDragPosition(caretRect: caret);
     _entry?.markNeedsBuild();
   }
@@ -366,6 +534,7 @@ class SelectionHandlesController {
     if (_dragging != side) return;
     _dragging = null;
     _fixedAnchor = null;
+    _pointerGlobal = null;
     _dragDocPosition = null;
     _magnifier.hide();
     _entry?.markNeedsBuild();
