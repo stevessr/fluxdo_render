@@ -25,6 +25,7 @@ import '../selection/selection_highlight_painter.dart';
 import '../selection/selection_registry.dart';
 import '../selection/selection_scope.dart';
 import 'cached_paragraph_text.dart';
+import 'find_highlight.dart';
 import 'inline_code_painter.dart';
 import 'paragraph_warmup.dart';
 
@@ -245,6 +246,20 @@ class _SelectableTextBoxState extends State<SelectableTextBox> {
     Widget keyedChild = compact
         ? child
         : KeyedSubtree(key: _childKey, child: child);
+
+    // 查找词底色:宿主给了查找词才挂(画在行内代码灰底之上、文字之下)。
+    final find = FluxdoFindHighlight.maybeOf(context);
+    if (find != null && find.terms.isNotEmpty) {
+      keyedChild = CustomPaint(
+        painter: FindHighlightPainter(
+          geometryGetter: _findGeometry,
+          projectionGetter: widget.projectionGetter,
+          terms: find.terms,
+          color: find.color,
+        ),
+        child: keyedChild,
+      );
+    }
 
     // 行内代码背景:文字下层自绘圆角灰底(跨行 RRect 合并),与选区无关 →
     // selectionEnabled 与否都画。代码**块**(codeLanguage != null,整块自带背景)

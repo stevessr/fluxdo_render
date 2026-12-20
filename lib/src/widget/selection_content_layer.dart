@@ -168,10 +168,7 @@ class _SelectionContentLayerState extends State<SelectionContentLayer>
   /// 绝对定位 overlay。这里在重排完成后(post-frame)按新几何重弹/重定位它们 ——
   /// **选区保留不清**。
   ///
-  /// 注意用 `show`(非 `reposition`):reposition 复用冻结的水平位置 `_cachedLeft`
-  /// (为消滚动左右抖),resize 后内容重新居中、该缓存失效,必须 `show` 重算;
-  /// 且若归属层的 State 被分块重建丢了 toolbar(reposition 因 _entry==null 失效),
-  /// 由「选区 base 所在 chunk」的本层重建并显示(判 chunkIndex 防多个 toolbar)。
+  /// 已显示的菜单沿用原有浮层，在原位置更新布局。仅归属层丢失时重建。
   @override
   void didChangeMetrics() {
     if (widget.controller.selection == null) return;
@@ -182,7 +179,7 @@ class _SelectionContentLayerState extends State<SelectionContentLayer>
       final data = _exporter.export(sel);
       if (data == null) return;
       if (_toolbar != null) {
-        _toolbar!.show(data); // 重置缓存 + 重定位(_entry 已在则只 markNeedsBuild)
+        _toolbar!.show(data);
       } else if (sel.base.blockId.chunkIndex == widget.chunkIndex) {
         // 本层是归属层但 toolbar 随 State 重建丢了 → 重建并显示。
         _toolbar = _buildToolbar();
@@ -410,20 +407,17 @@ class _SelectionContentLayerState extends State<SelectionContentLayer>
     }
   }
 
-  /// toolbar「全选」:全选后移动端**保持** toolbar/手柄并按新选区重定位,
-  /// 桌面收起 toolbar(对齐 SDK contextMenuButtonItems onSelectAll :1723-1729)。
+  /// 手柄跟随触摸或触控笔选区，鼠标和键盘选区没有手柄。
+  bool get _fromTouch => _handles?.isShowing ?? false;
+
+  /// 触摸全选后保留工具栏和手柄，鼠标全选后收起工具栏。
   void _handleSelectAll() {
     SelectionNavigator.selectAll(widget.controller);
-    switch (defaultTargetPlatform) {
-      case TargetPlatform.android:
-      case TargetPlatform.iOS:
-      case TargetPlatform.fuchsia:
-        _reshowToolbarForCurrentSelection();
-      case TargetPlatform.linux:
-      case TargetPlatform.macOS:
-      case TargetPlatform.windows:
-        _toolbar?.hide();
-        _toolbar = null;
+    if (_fromTouch) {
+      _reshowToolbarForCurrentSelection();
+    } else {
+      _toolbar?.hide();
+      _toolbar = null;
     }
   }
 
@@ -432,6 +426,7 @@ class _SelectionContentLayerState extends State<SelectionContentLayer>
   SelectionToolbar _buildToolbar() {
     return SelectionToolbar(
       context: context,
+      fromTouch: _fromTouch,
       // 与内容同 groupId:点 toolbar 不触发 onTapOutside 清除。
       tapRegionGroupId: widget.controller,
       onSelectAll: _handleSelectAll,
@@ -779,7 +774,18 @@ class _SelectionContentLayerState extends State<SelectionContentLayer>
             },
           ),
         },
-        child: Focus(focusNode: _focusNode, child: child),
+        child: Focus(
+          focusNode: _focusNode,
+          onKeyEvent: (_, event) {
+            if (event is KeyDownEvent &&
+                event.logicalKey == LogicalKeyboardKey.escape &&
+                (_toolbar?.collapseOverflow() ?? false)) {
+              return KeyEventResult.handled;
+            }
+            return KeyEventResult.ignored;
+          },
+          child: child,
+        ),
       ),
     );
   }

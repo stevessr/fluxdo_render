@@ -362,7 +362,7 @@ class _SelectionGestureLayerState extends State<SelectionGestureLayer>
     );
   }
 
-  /// 全局点是否落在当前选区高亮矩形内(iOS 单击选区 toggle 工具栏用)。
+  /// 全局点是否落在当前选区高亮矩形内，行尾空白和行间空隙不算选中。
   bool _positionIsOnSelection(Offset global) {
     final sel = widget.controller.selection;
     if (sel == null || sel.isCollapsed) return false;
@@ -559,6 +559,19 @@ class _SelectionGestureLayerState extends State<SelectionGestureLayer>
     return RawGestureDetector(
       behavior: HitTestBehavior.translucent,
       gestures: {
+        // 右键命中选中文字时保留复制和引用操作，其它位置交给宿主菜单。
+        _SelectionSecondaryTapRecognizer:
+            GestureRecognizerFactoryWithHandlers<
+              _SelectionSecondaryTapRecognizer
+            >(() => _SelectionSecondaryTapRecognizer(debugOwner: this), (r) {
+              r
+                ..gestureSettings = gestureSettings
+                ..hitsSelection = _positionIsOnSelection
+                ..onSecondaryTapUp = (_) {
+                  _lastInputWasTouch = false;
+                  _finish();
+                };
+            }),
         // 鼠标:tap 连击 + drag 选区；触控板 pan/zoom 留给滚动。
         RegionTapAndPanGestureRecognizer:
             GestureRecognizerFactoryWithHandlers<
@@ -645,6 +658,18 @@ class _SelectionGestureLayerState extends State<SelectionGestureLayer>
       child: widget.child,
     );
   }
+}
+
+/// 必须在参加手势竞争前检查落点，等右键抬起再判断会吞掉选区外的右键。
+class _SelectionSecondaryTapRecognizer extends TapGestureRecognizer {
+  _SelectionSecondaryTapRecognizer({super.debugOwner})
+    : super(supportedDevices: const {PointerDeviceKind.mouse});
+
+  late bool Function(Offset) hitsSelection;
+
+  @override
+  bool isPointerAllowed(PointerDownEvent event) =>
+      super.isPointerAllowed(event) && hitsSelection(event.position);
 }
 
 /// 阅读态触摸长按识别器：落点在选区手柄热区时直接不参赛，防止按住手柄停顿

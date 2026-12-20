@@ -28,6 +28,7 @@ export 'src/render/code_block_handler.dart';
 export 'src/render/content_tap_target.dart';
 export 'src/render/emoji_handler.dart';
 export 'src/render/footnote_handler.dart';
+export 'src/render/find_highlight.dart' show FluxdoFindHighlight;
 export 'src/render/hashtag_icons.dart';
 export 'src/render/iframe_handler.dart';
 export 'src/render/audio_handler.dart';

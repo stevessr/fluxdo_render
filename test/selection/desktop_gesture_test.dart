@@ -84,6 +84,58 @@ void main() {
     expect(result, isNotNull, reason: '松手应导出 SelectionData');
   });
 
+  testWidgets('只在选区高亮内接管鼠标右键，未选中的同段文字交给外层', (tester) async {
+    final controller = SelectionController(SelectionRegistry());
+    var menus = 0;
+    var selections = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: GestureDetector(
+            onSecondaryTapUp: (_) => menus++,
+            child: SelectionScope(
+              controller: controller,
+              child: SelectionGestureLayer(
+                controller: controller,
+                onSelectionChanged: (data, {bool fromTouch = false}) {
+                  if (data != null) selections++;
+                },
+                child: const InlineSpanText(
+                  inlines: [TextRun('Hello world selection test')],
+                  baseStyle: TextStyle(fontSize: 20),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final box = textGeometryAt(tester).renderBox;
+    final start = box.localToGlobal(const Offset(3, 8));
+    final drag = await tester.startGesture(
+      start,
+      kind: PointerDeviceKind.mouse,
+    );
+    await tester.pump();
+    await drag.moveTo(start + const Offset(100, 0));
+    await tester.pump();
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(selections, 1);
+    Future<void> rightClick(double dx) => tester.tapAt(
+      start + Offset(dx, 0),
+      buttons: kSecondaryButton,
+      kind: PointerDeviceKind.mouse,
+    );
+    await rightClick(40);
+    expect(selections, 2);
+    expect(menus, 0);
+    await rightClick(180);
+    expect(selections, 2);
+    expect(menus, 1);
+  });
+
   testWidgets('鼠标双击选词', (tester) async {
     final c = SelectionController(SelectionRegistry());
     await tester.pumpWidget(host(c, const [TextRun('Hello world')]));

@@ -6,11 +6,7 @@ import 'package:fluxdo_render/src/selection/selection_toolbar.dart';
 void main() {
   // 用一个能拿到 Overlay 的 host 测 toolbar show/reposition/hide。
   //
-  // toolbar 现由 AdaptiveTextSelectionToolbar 承载:测试环境平台为 android →
-  // Material TextSelectionToolbar,copy/selectAll label 走 MaterialLocalizations
-  // (默认英文 'Copy'/'Select all');「引用」等自定义按钮仍是中文 label。
-  // 定位(上/下翻转、夹边)由 SDK TextSelectionToolbarLayoutDelegate 处理,
-  // 这里只验证「跟随选区、始终可见」的宏观行为。
+  // 复制、全选走 MaterialLocalizations（测试环境默认英文），其他按钮使用传入的文案。
   Future<SelectionToolbar> mountToolbar(
     WidgetTester tester, {
     required void Function(String) onQuote,
@@ -29,6 +25,7 @@ void main() {
     );
     return SelectionToolbar(
       context: ctx,
+      fromTouch: true,
       onQuote: onQuote,
       onCopied: null,
       onSelectAll: onSelectAll,
@@ -87,7 +84,6 @@ void main() {
     expect(y1, lessThan(y0), reason: 'toolbar 应跟随选区连续上移');
 
     // 选区滚到屏幕上方很远(仍有可见几何)→ toolbar **夹在视口内保持可见**
-    // (anchor 已 clamp 进 overlay,SDK delegate 再夹一道;而非滑出屏幕)。
     t.reposition(dataAt(const Rect.fromLTWH(100, -500, 80, 20)));
     await tester.pump();
     final y2 = tester.getTopLeft(copyText).dy;
@@ -169,7 +165,7 @@ void main() {
     expect(quoted, 'hello');
   });
 
-  testWidgets('上方放不下 → toolbar 翻到选区下方(SDK delegate)', (tester) async {
+  testWidgets('上方放不下 → toolbar 翻到选区下方', (tester) async {
     final t = await mountToolbar(tester, onQuote: (_) {});
     // 选区贴屏幕顶(y=10):上方放不下 toolbar → 翻到选区下方。
     t.show(dataAt(const Rect.fromLTWH(100, 10, 80, 20)));
@@ -190,7 +186,7 @@ void main() {
     t.hide();
   });
 
-  testWidgets('选区靠屏幕右边 → toolbar 夹回视口内(SDK delegate)',
+  testWidgets('选区靠屏幕右边 → toolbar 夹回视口内',
       (tester) async {
     final t = await mountToolbar(tester, onQuote: (_) {});
     final screenW =
@@ -201,7 +197,7 @@ void main() {
     // toolbar 整体不应超出右边界(取「引用」= 最右按钮的右沿)。
     final tr = tester.getTopRight(find.text('引用'));
     expect(tr.dx, lessThanOrEqualTo(screenW),
-        reason: 'SDK delegate 应把 toolbar 夹回视口内,不超右边界');
+        reason: 'toolbar 应夹回视口内,不超右边界');
     t.hide();
   });
   testWidgets('官方菜单互斥：后显示的菜单替换旧菜单，旧控制器不能关闭新菜单', (tester) async {
@@ -211,19 +207,20 @@ void main() {
     final ctx = tester.element(find.byType(Scaffold));
     final second = SelectionToolbar(
       context: ctx,
+      fromTouch: true,
       onQuote: null,
       onCopied: null,
     );
     second.show(dataAt(const Rect.fromLTWH(100, 400, 80, 20)));
     await tester.pump();
-    expect(find.byType(TextSelectionToolbar), findsOneWidget);
+    expect(copyText, findsOneWidget);
     expect(find.text('引用'), findsNothing);
     first.hide();
     await tester.pump();
-    expect(find.byType(TextSelectionToolbar), findsOneWidget);
+    expect(copyText, findsOneWidget);
     ContextMenuController.removeAny();
     await tester.pump();
-    expect(find.byType(TextSelectionToolbar), findsNothing);
+    expect(copyText, findsNothing);
   });
 
 }
